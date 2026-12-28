@@ -1,6 +1,6 @@
 discord.py[voice]
-yt-dlp
-aiohttp
 davey
 PyNaCl
+yt-dlp
+aiohttp
 imageio-ffmpeg
