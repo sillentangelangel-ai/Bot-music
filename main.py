@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 from urllib.parse import quote
 from aiohttp import web
 import discord
@@ -16,10 +17,26 @@ def load_tokens() -> list[str]:
     return [t.strip() for t in raw.split(",") if t.strip()]
 
 
-def pick_bot(bots: list[commands.Bot], ctx: commands.Context, raw: str | None) -> tuple[commands.Bot | None, str]:
+def get_ffmpeg_executable() -> str:
+    env_path = os.environ.get("FFMPEG_PATH", "").strip()
+    if env_path and os.path.exists(env_path):
+        return env_path
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return "ffmpeg"
+
+
+def pick_bot(
+    bots: list[commands.Bot], ctx: commands.Context, raw: str | None
+) -> tuple[commands.Bot | None, str]:
     text = (raw or "").strip()
 
-    # 1) منشن حقيقي
     if ctx.message.mentions:
         target_id = ctx.message.mentions[0].id
         rest = re.sub(r"<@!?\d+>", "", text, count=1).strip()
@@ -28,7 +45,6 @@ def pick_bot(bots: list[commands.Bot], ctx: commands.Context, raw: str | None) -
                 return b, rest
         return bots[0], rest
 
-    # 2) رقم في البداية (مثل 1 أو 2)
     m = re.match(r"^(\d+)(?:\s+(.*))?$", text)
     if m:
         idx = int(m.group(1)) - 1
@@ -36,8 +52,11 @@ def pick_bot(bots: list[commands.Bot], ctx: commands.Context, raw: str | None) -
         if 0 <= idx < len(bots):
             return bots[idx], rest
 
-    # 3) افتراضي: أول بوت (أو بوت متصل في نفس الروم)
-    vc_id = ctx.author.voice.channel.id if ctx.author and ctx.author.voice and ctx.author.voice.channel else None
+    vc_id = (
+        ctx.author.voice.channel.id
+        if ctx.author and ctx.author.voice and ctx.author.voice.channel
+        else None
+    )
     if vc_id:
         for b in bots:
             if any(c.channel and c.channel.id == vc_id for c in b.voice_clients):
@@ -65,11 +84,13 @@ async def fetch_spotify_title(url: str) -> str | None:
         return None
 
 
-async def run_yt_dlp(target: str, extra_args: list[str] | None = None) -> tuple[str, str] | None:
+async def run_yt_dlp(
+    target: str, extra_args: list[str] | None = None
+) -> tuple[str, str] | None:
     cmd = [
         "yt-dlp",
         "-f",
-        "bestaudio[ext=m4a]/bestaudio/best",
+        "bestaudio[ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
         "--no-playlist",
         "--no-warnings",
         "--user-agent",
@@ -92,7 +113,11 @@ async def run_yt_dlp(target: str, extra_args: list[str] | None = None) -> tuple[
         proc.kill()
         return None
 
-    lines = [x.strip() for x in out.decode("utf-8", errors="ignore").splitlines() if x.strip()]
+    lines = [
+        x.strip()
+        for x in out.decode("utf-8", errors="ignore").splitlines()
+        if x.strip()
+    ]
     if len(lines) >= 2 and lines[1].startswith("http"):
         return lines[0], lines[1]
 
@@ -105,28 +130,20 @@ async def run_yt_dlp(target: str, extra_args: list[str] | None = None) -> tuple[
 async def resolve_audio(query: str) -> tuple[str, str]:
     cleaned = query.strip()
 
-    # إذا كان رابط سبوتيفاي، نحول العنوان إلى بحث نصي
     if "open.spotify.com" in cleaned:
         spotify_title = await fetch_spotify_title(cleaned)
-        if spotify_title:
-            cleaned = spotify_title
-        else:
-            slug = cleaned.split("?")[0].rstrip("/").split("/")[-1]
-            cleaned = slug.replace("-", " ")
+        cleaned = spotify_title or cleaned.split("?")[0].rstrip("/").split("/")[-1].replace("-", " ")
 
-    # 1) رابط مباشر (يوتيوب / ساوند كلاود / غيره)
     if re.match(r"^https?://", cleaned):
         res = await run_yt_dlp(cleaned)
         if res:
             return res
         raise RuntimeError("تعذر استخراج الصوت من الرابط المباشر.")
 
-    # 2) SoundCloud أولاً (أقل حظراً على سيرفرات Render من YouTube)
     sc_res = await run_yt_dlp(f"scsearch1:{cleaned}")
     if sc_res:
         return sc_res
 
-    # 3) YouTube كخيار ثاني
     yt_res = await run_yt_dlp(
         f"ytsearch1:{cleaned}",
         extra_args=["--extractor-args", "youtube:player_client=android,web"],
@@ -143,6 +160,7 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
     intents.voice_states = True
 
     router = commands.Bot(command_prefix=PREFIX, intents=intents)
+    ffmpeg_exe = get_ffmpeg_executable()
 
     async def get_voice_chat(ctx: commands.Context) -> discord.VoiceChannel | None:
         if not ctx.guild or not isinstance(ctx.author, discord.Member):
@@ -181,7 +199,7 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
 
     @router.event
     async def on_ready() -> None:
-        print(f"Router ready: {router.user} ({router.user.id})")
+        print(f"Router ready: {router.user} ({router.user.id}) | ffmpeg={ffmpeg_exe}")
 
     @router.command(name="دخول")
     async def cmd_join(ctx: commands.Context, *, raw: str | None = None) -> None:
@@ -219,15 +237,29 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
             return
         if vc.is_playing() or vc.is_paused():
             vc.stop()
+
         ffmpeg_opts = {
-            "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-            "options": "-vn",
+            "executable": ffmpeg_exe,
+            "before_options": "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+            "options": "-vn -loglevel error",
         }
+
+        def after_play(err: Exception | None) -> None:
+            if err:
+                print(f"PLAYBACK ERR ({bot.user}): {err}")
+                asyncio.run_coroutine_threadsafe(
+                    ctx.send(f"انقطع الصوت: `{err}`"), bot.loop
+                )
+
         try:
-            vc.play(discord.FFmpegPCMAudio(url, **ffmpeg_opts))
+            pcm = discord.FFmpegPCMAudio(url, **ffmpeg_opts)
+            source = discord.PCMVolumeTransformer(pcm, volume=1.0)
+            vc.play(source, after=after_play)
         except Exception as e:
+            print(f"FFMPEG LAUNCH ERR: {type(e).__name__}: {e}")
             await ctx.send(f"خطأ في تشغيل FFmpeg: `{e}`")
             return
+
         await ctx.send(f"شغّلت **{title}** عبر **{bot.user.display_name}**.")
 
     @router.command(name="توقيف")
