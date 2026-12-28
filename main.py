@@ -1,12 +1,14 @@
 import asyncio
+import json
 import os
 import re
+from urllib.parse import quote
 from aiohttp import web
 import discord
 from discord.ext import commands
 
 PREFIX = "!"
-YT_DLP_TIMEOUT = 25
+YT_DLP_TIMEOUT = 30
 
 
 def load_tokens() -> list[str]:
@@ -43,28 +45,96 @@ def pick_bot(bots: list[commands.Bot], ctx: commands.Context, raw: str | None) -
     return bots[0], text
 
 
-async def resolve_audio(query: str) -> tuple[str, str]:
-    target = query if re.match(r"^https?://", query.strip()) else f"ytsearch1:{query.strip()}"
-    proc = await asyncio.create_subprocess_exec(
+async def fetch_spotify_title(url: str) -> str | None:
+    oembed_url = f"https://open.spotify.com/oembed?url={quote(url, safe='')}"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "curl",
+            "-fsSL",
+            "--max-time",
+            "8",
+            oembed_url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        data = json.loads(out.decode("utf-8", errors="ignore"))
+        title = (data.get("title") or "").strip()
+        return title or None
+    except Exception:
+        return None
+
+
+async def run_yt_dlp(target: str, extra_args: list[str] | None = None) -> tuple[str, str] | None:
+    cmd = [
         "yt-dlp",
         "-f",
-        "bestaudio/best",
+        "bestaudio[ext=m4a]/bestaudio/best",
         "--no-playlist",
+        "--no-warnings",
+        "--user-agent",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "--print",
         "%(title)s\n%(url)s",
-        target,
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.append(target)
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=YT_DLP_TIMEOUT)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=YT_DLP_TIMEOUT)
     except asyncio.TimeoutError:
         proc.kill()
-        raise RuntimeError("انتهى وقت البحث")
+        return None
+
     lines = [x.strip() for x in out.decode("utf-8", errors="ignore").splitlines() if x.strip()]
-    if len(lines) < 2:
-        raise RuntimeError("ما قدرت أجيب رابط الصوت")
-    return lines[0], lines[1]
+    if len(lines) >= 2 and lines[1].startswith("http"):
+        return lines[0], lines[1]
+
+    err_text = err.decode("utf-8", errors="ignore").strip()
+    if err_text:
+        print(f"YT-DLP ERR ({target}): {err_text[-300:]}")
+    return None
+
+
+async def resolve_audio(query: str) -> tuple[str, str]:
+    cleaned = query.strip()
+
+    # إذا كان رابط سبوتيفاي، نحول العنوان إلى بحث نصي
+    if "open.spotify.com" in cleaned:
+        spotify_title = await fetch_spotify_title(cleaned)
+        if spotify_title:
+            cleaned = spotify_title
+        else:
+            slug = cleaned.split("?")[0].rstrip("/").split("/")[-1]
+            cleaned = slug.replace("-", " ")
+
+    # 1) رابط مباشر (يوتيوب / ساوند كلاود / غيره)
+    if re.match(r"^https?://", cleaned):
+        res = await run_yt_dlp(cleaned)
+        if res:
+            return res
+        raise RuntimeError("تعذر استخراج الصوت من الرابط المباشر.")
+
+    # 2) SoundCloud أولاً (أقل حظراً على سيرفرات Render من YouTube)
+    sc_res = await run_yt_dlp(f"scsearch1:{cleaned}")
+    if sc_res:
+        return sc_res
+
+    # 3) YouTube كخيار ثاني
+    yt_res = await run_yt_dlp(
+        f"ytsearch1:{cleaned}",
+        extra_args=["--extractor-args", "youtube:player_client=android,web"],
+    )
+    if yt_res:
+        return yt_res
+
+    raise RuntimeError("تعذر جلب الصوت من SoundCloud أو YouTube.")
 
 
 def create_router(bots: list[commands.Bot]) -> commands.Bot:
@@ -149,8 +219,15 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
             return
         if vc.is_playing() or vc.is_paused():
             vc.stop()
-        ffmpeg_opts = {"before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5", "options": "-vn"}
-        vc.play(discord.FFmpegPCMAudio(url, **ffmpeg_opts))
+        ffmpeg_opts = {
+            "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+            "options": "-vn",
+        }
+        try:
+            vc.play(discord.FFmpegPCMAudio(url, **ffmpeg_opts))
+        except Exception as e:
+            await ctx.send(f"خطأ في تشغيل FFmpeg: `{e}`")
+            return
         await ctx.send(f"شغّلت **{title}** عبر **{bot.user.display_name}**.")
 
     @router.command(name="توقيف")
