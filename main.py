@@ -132,7 +132,10 @@ async def resolve_audio(query: str) -> tuple[str, str]:
 
     if "open.spotify.com" in cleaned:
         spotify_title = await fetch_spotify_title(cleaned)
-        cleaned = spotify_title or cleaned.split("?")[0].rstrip("/").split("/")[-1].replace("-", " ")
+        cleaned = (
+            spotify_title
+            or cleaned.split("?")[0].rstrip("/").split("/")[-1].replace("-", " ")
+        )
 
     if re.match(r"^https?://", cleaned):
         res = await run_yt_dlp(cleaned)
@@ -199,7 +202,9 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
 
     @router.event
     async def on_ready() -> None:
-        print(f"Router ready: {router.user} ({router.user.id}) | ffmpeg={ffmpeg_exe}")
+        print(
+            f"Router ready: {router.user} ({router.user.id}) | ffmpeg={ffmpeg_exe}"
+        )
 
     @router.command(name="دخول")
     async def cmd_join(ctx: commands.Context, *, raw: str | None = None) -> None:
@@ -238,23 +243,31 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
         if vc.is_playing() or vc.is_paused():
             vc.stop()
 
-        ffmpeg_opts = {
-            "executable": ffmpeg_exe,
-            "before_options": "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-            "options": "-vn -loglevel error",
-        }
+        before_opts = (
+            "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+        )
+        ffmpeg_args = "-vn -af volume=1.0 -f s16le -ar 48000 -ac 2"
+
+        print(f"PLAY URL ({bot.user}): {url}")
+        print(
+            f"FFMPEG EXE: {ffmpeg_exe} | EXISTS: {os.path.exists(ffmpeg_exe)}"
+        )
 
         def after_play(err: Exception | None) -> None:
+            print(f"AFTER PLAY ({bot.user}): err={err!r}")
             if err:
-                print(f"PLAYBACK ERR ({bot.user}): {err}")
                 asyncio.run_coroutine_threadsafe(
                     ctx.send(f"انقطع الصوت: `{err}`"), bot.loop
                 )
 
         try:
-            pcm = discord.FFmpegPCMAudio(url, **ffmpeg_opts)
-            source = discord.PCMVolumeTransformer(pcm, volume=1.0)
-            vc.play(source, after=after_play)
+            pcm = discord.FFmpegPCMAudio(
+                url,
+                executable=ffmpeg_exe,
+                before_options=before_opts,
+                options=ffmpeg_args,
+            )
+            vc.play(pcm, after=after_play)
         except Exception as e:
             print(f"FFMPEG LAUNCH ERR: {type(e).__name__}: {e}")
             await ctx.send(f"خطأ في تشغيل FFmpeg: `{e}`")
