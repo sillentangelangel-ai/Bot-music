@@ -86,17 +86,28 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
             return None
         return vc_state.channel
 
-    async def connect_bot(bot: commands.Bot, guild_id: int, vc_id: int) -> discord.VoiceClient | None:
+    async def connect_bot(
+        bot: commands.Bot,
+        guild_id: int,
+        vc_id: int,
+        ctx: commands.Context,
+    ) -> discord.VoiceClient | None:
         guild = bot.get_guild(guild_id)
         ch = guild.get_channel(vc_id) if guild else None
         if not isinstance(ch, discord.VoiceChannel):
+            await ctx.send("ما لقيت الروم الصوتي للبوت.")
             return None
-        vc = next((c for c in bot.voice_clients if c.guild.id == guild_id), None)
-        if vc and vc.is_connected():
-            if vc.channel.id != vc_id:
-                await vc.move_to(ch)
-            return vc
-        return await ch.connect()
+        try:
+            vc = next((c for c in bot.voice_clients if c.guild.id == guild_id), None)
+            if vc and vc.is_connected():
+                if vc.channel.id != vc_id:
+                    await vc.move_to(ch)
+                return vc
+            return await ch.connect(timeout=15.0, reconnect=True)
+        except Exception as e:
+            print(f"CONNECT ERROR: {type(e).__name__}: {e}")
+            await ctx.send(f"فشل الدخول: `{type(e).__name__}: {e}`")
+            return None
 
     @router.event
     async def on_ready() -> None:
@@ -111,9 +122,8 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
         if not bot or not bot.is_ready():
             await ctx.send("البوت غير جاهز.")
             return
-        vc = await connect_bot(bot, ctx.guild.id, vc_ch.id)
+        vc = await connect_bot(bot, ctx.guild.id, vc_ch.id, ctx)
         if not vc:
-            await ctx.send("ما قدر يدخل (تأكد من وجوده في السيرفر وصلاحية Connect).")
             return
         await ctx.send(f"دخل **{bot.user.display_name}**.")
 
@@ -129,9 +139,8 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
         if not bot or not bot.is_ready():
             await ctx.send("البوت غير جاهز.")
             return
-        vc = await connect_bot(bot, ctx.guild.id, vc_ch.id)
+        vc = await connect_bot(bot, ctx.guild.id, vc_ch.id, ctx)
         if not vc:
-            await ctx.send("ما قدر يدخل الروم.")
             return
         try:
             title, url = await resolve_audio(query)
