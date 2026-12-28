@@ -246,12 +246,10 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
         before_opts = (
             "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
         )
-        ffmpeg_args = "-vn -af volume=1.0 -f s16le -ar 48000 -ac 2"
+        ffmpeg_args = "-vn -loglevel warning"
 
         print(f"PLAY URL ({bot.user}): {url}")
-        print(
-            f"FFMPEG EXE: {ffmpeg_exe} | EXISTS: {os.path.exists(ffmpeg_exe)}"
-        )
+        print(f"FFMPEG EXE: {ffmpeg_exe} | EXISTS: {os.path.exists(ffmpeg_exe)}")
 
         def after_play(err: Exception | None) -> None:
             print(f"AFTER PLAY ({bot.user}): err={err!r}")
