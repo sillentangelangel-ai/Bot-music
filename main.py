@@ -10,7 +10,7 @@ from discord.ext import commands
 PREFIX = "!"
 LOGIN_DELAY_SECONDS = 2.5
 YT_DLP_TIMEOUT = 25
-MAX_INDEXED_BOTS = 20
+MENTION_RE = re.compile(r"^<@!?(\d+)>(?:\s+(.*))?$")
 
 
 @dataclass
@@ -27,6 +27,15 @@ def load_tokens() -> list[str]:
 
 def is_url(text: str) -> bool:
     return bool(re.match(r"^https?://", text.strip()))
+
+
+def parse_mention_and_rest(raw: str | None) -> tuple[int | None, str]:
+    if not raw:
+        return None, ""
+    match = MENTION_RE.match(raw.strip())
+    if not match:
+        return None, raw.strip()
+    return int(match.group(1)), (match.group(2) or "").strip()
 
 
 async def resolve_audio_query(query: str) -> tuple[str, str]:
@@ -71,6 +80,12 @@ class MusicPool:
         self.bots: list[commands.Bot] = []
         self.sessions: dict[int, RoomSession] = {}  # channel_id -> RoomSession
         self.lock = asyncio.Lock()
+
+    def find_index_by_user_id(self, user_id: int) -> int | None:
+        for idx, bot in enumerate(self.bots):
+            if bot.user and bot.user.id == user_id:
+                return idx
+        return None
 
     def get_free_bot_index(self) -> int | None:
         used = {s.bot_index for s in self.sessions.values()}
@@ -155,20 +170,33 @@ def create_bot(bot_index: int, is_router: bool) -> commands.Bot:
     @bot.event
     async def on_ready() -> None:
         role = "Router" if is_router else "Worker"
-        print(f"[Music #{bot_index + 1:02d} | {role}] متصل كـ {bot.user}")
+        print(f"[Music #{bot_index + 1:02d} | {role}] متصل كـ {bot.user} (ID: {bot.user.id})")
 
     if not is_router:
         return bot
 
-    async def join_specific_worker(
+    async def require_voice_chat(ctx: commands.Context) -> discord.VoiceChannel | None:
+        if not ctx.guild or not isinstance(ctx.author, discord.Member):
+            return None
+        voice_state = ctx.author.voice
+        if not voice_state or not isinstance(voice_state.channel, discord.VoiceChannel):
+            await ctx.send("ادخل روم صوتي أولاً.")
+            return None
+        voice_channel = voice_state.channel
+        if ctx.channel.id != voice_channel.id:
+            await ctx.send(f"اكتب الأمر داخل شات الروم الصوتي **{voice_channel.name}** فقط.")
+            return None
+        return voice_channel
+
+    async def join_worker_in_channel(
         ctx: commands.Context,
         worker_index: int,
-        voice_channel: discord.VoiceChannel | discord.StageChannel,
+        voice_channel: discord.VoiceChannel,
     ) -> tuple[commands.Bot | None, discord.VoiceClient | None]:
         if not ctx.guild:
             return None, None
         if worker_index < 0 or worker_index >= len(pool.bots):
-            await ctx.send(f"رقم البوت غير موجود. المتاح من `1` إلى `{len(pool.bots)}`.")
+            await ctx.send("البوت الممنشن غير ضمن قائمة `MUSIC_TOKENS`.")
             return None, None
 
         worker = pool.bots[worker_index]
@@ -190,232 +218,200 @@ def create_bot(bot_index: int, is_router: bool) -> commands.Bot:
 
         return worker, vc
 
-    async def leave_specific_worker(ctx: commands.Context, worker_index: int) -> None:
-        if not ctx.guild:
-            return
+    async def stop_worker_in_channel(
+        ctx: commands.Context,
+        worker_index: int,
+        voice_channel: discord.VoiceChannel,
+        disconnect: bool,
+    ) -> None:
         if worker_index < 0 or worker_index >= len(pool.bots):
-            await ctx.send(f"رقم البوت غير موجود. المتاح من `1` إلى `{len(pool.bots)}`.")
+            await ctx.send("البوت الممنشن غير ضمن قائمة `MUSIC_TOKENS`.")
             return
 
         worker = pool.bots[worker_index]
-        vc = next((c for c in worker.voice_clients if c.guild.id == ctx.guild.id), None)
+        vc = next(
+            (c for c in worker.voice_clients if c.channel and c.channel.id == voice_channel.id),
+            None,
+        )
+        session = pool.sessions.get(voice_channel.id)
+        if session and session.bot_index == worker_index:
+            session.queue.clear()
+            session.current = None
+
         if vc and vc.is_connected():
             if vc.is_playing() or vc.is_paused():
                 vc.stop()
-            await vc.disconnect(force=True)
-            pool.release_sessions_for_bot(worker_index)
-            await ctx.send(f"تم إخراج **Music #{worker_index + 1:02d}** من الروم.")
-        else:
-            pool.release_sessions_for_bot(worker_index)
-            await ctx.send(f"**Music #{worker_index + 1:02d}** ليس متصلاً بأي روم في هذا السيرفر.")
-
-    @bot.command(name="ش")
-    async def cmd_play(ctx: commands.Context, *, query: str | None = None) -> None:
-        if not ctx.guild or not isinstance(ctx.author, discord.Member):
-            return
-        if not ctx.author.voice or not ctx.author.voice.channel:
-            await ctx.send("ادخل روم صوتي أولاً ثم اكتب `!ش اسم الأغنية أو الرابط`.")
-            return
-        if not query:
-            await ctx.send("اكتب اسم الأغنية أو الرابط بعد `!ش`.")
-            return
-
-        voice_channel = ctx.author.voice.channel
-        async with pool.lock:
-            session = pool.sessions.get(voice_channel.id)
-            if session is None:
-                chosen_idx = pool.get_free_bot_index()
-                if chosen_idx is None:
-                    await ctx.send("كل بوتات الميوزك مشغولة حالياً.")
-                    return
-
-                worker, vc = await join_specific_worker(ctx, chosen_idx, voice_channel)
-                if not worker or not vc:
-                    return
-
-                session = RoomSession(bot_index=chosen_idx)
-                pool.sessions[voice_channel.id] = session
-                await ctx.send(f"دخل **Music #{chosen_idx + 1:02d}** إلى الروم **{voice_channel.name}**.")
-
-            session.queue.append(query)
-            worker = pool.bots[session.bot_index]
-            vc = next(
-                (c for c in worker.voice_clients if c.channel and c.channel.id == voice_channel.id),
-                None,
-            )
-            if vc and not vc.is_playing() and not vc.is_paused():
-                await play_next(worker, session.bot_index, voice_channel.id, ctx.channel)
-            else:
-                await ctx.send(f"تمت إضافة المقطع إلى قائمة **Music #{session.bot_index + 1:02d}**.")
-
-    @bot.command(name="توقيف")
-    async def cmd_stop(ctx: commands.Context) -> None:
-        if not ctx.guild or not isinstance(ctx.author, discord.Member):
-            return
-        if not ctx.author.voice or not ctx.author.voice.channel:
-            await ctx.send("ادخل الروم الصوتي الذي يعمل فيه البوت لإيقافه.")
-            return
-
-        voice_channel = ctx.author.voice.channel
-        async with pool.lock:
-            session = pool.sessions.get(voice_channel.id)
-            if not session:
-                await ctx.send("لا يوجد بوت ميوزك نشط في هذا الروم.")
-                return
-
-            worker = pool.bots[session.bot_index]
-            vc = next(
-                (c for c in worker.voice_clients if c.channel and c.channel.id == voice_channel.id),
-                None,
-            )
-            session.queue.clear()
-            session.current = None
-            if vc:
-                if vc.is_playing() or vc.is_paused():
-                    vc.stop()
+            if disconnect:
                 await vc.disconnect(force=True)
-            pool.release_channel(voice_channel.id)
-            await ctx.send(f"تم إيقاف وفصل **Music #{session.bot_index + 1:02d}** من **{voice_channel.name}**.")
+                pool.release_sessions_for_bot(worker_index)
+                await ctx.send(f"تم إيقاف وإخراج **Music #{worker_index + 1:02d}** من **{voice_channel.name}**.")
+            else:
+                await ctx.send(f"تم إيقاف التشغيل في **Music #{worker_index + 1:02d}**.")
+        else:
+            if disconnect:
+                pool.release_sessions_for_bot(worker_index)
+            await ctx.send(f"**Music #{worker_index + 1:02d}** ليس متصلاً في هذا الروم.")
 
     @bot.command(name="دخول")
-    async def cmd_join(ctx: commands.Context, bot_num: int | None = None) -> None:
-        if not ctx.guild or not isinstance(ctx.author, discord.Member):
-            return
-        if not ctx.author.voice or not ctx.author.voice.channel:
-            await ctx.send("ادخل روم صوتي أولاً ثم اكتب `!دخول 1`.")
-            return
-        if bot_num is None:
-            await ctx.send(f"اكتب رقم البوت، مثلاً: `!دخول 1` (المتاح 1 إلى {len(pool.bots)}).")
+    async def cmd_join(ctx: commands.Context, *, args: str | None = None) -> None:
+        voice_channel = await require_voice_chat(ctx)
+        if not voice_channel:
             return
 
-        voice_channel = ctx.author.voice.channel
+        target_id, _ = parse_mention_and_rest(args)
+        if target_id is None:
+            await ctx.send("منشن البوت بعد الأمر، مثال: `!دخول @Bot`")
+            return
+
+        worker_index = pool.find_index_by_user_id(target_id)
+        if worker_index is None:
+            await ctx.send("هذا المنشن ليس لأي بوت موجود في `MUSIC_TOKENS`.")
+            return
+
         async with pool.lock:
-            worker, _ = await join_specific_worker(ctx, bot_num - 1, voice_channel)
+            worker, _ = await join_worker_in_channel(ctx, worker_index, voice_channel)
             if worker:
-                await ctx.send(f"دخل **Music #{bot_num:02d}** إلى **{voice_channel.name}** بدون تشغيل.")
+                await ctx.send(f"دخل **Music #{worker_index + 1:02d}** إلى **{voice_channel.name}**.")
 
     @bot.command(name="خروج")
-    async def cmd_leave(ctx: commands.Context, bot_num: int | None = None) -> None:
-        if not ctx.guild:
+    async def cmd_leave(ctx: commands.Context, *, args: str | None = None) -> None:
+        voice_channel = await require_voice_chat(ctx)
+        if not voice_channel:
             return
-        if bot_num is None:
-            await ctx.send(f"اكتب رقم البوت، مثلاً: `!خروج 1` أو `!خروج1`.")
+
+        target_id, _ = parse_mention_and_rest(args)
+        if target_id is None:
+            await ctx.send("منشن البوت بعد الأمر، مثال: `!خروج @Bot`")
             return
+
+        worker_index = pool.find_index_by_user_id(target_id)
+        if worker_index is None:
+            await ctx.send("هذا المنشن ليس لأي بوت موجود في `MUSIC_TOKENS`.")
+            return
+
         async with pool.lock:
-            await leave_specific_worker(ctx, bot_num - 1)
+            await stop_worker_in_channel(ctx, worker_index, voice_channel, disconnect=True)
+
+    @bot.command(name="ش")
+    async def cmd_play(ctx: commands.Context, *, raw: str | None = None) -> None:
+        voice_channel = await require_voice_chat(ctx)
+        if not voice_channel:
+            return
+        if not raw:
+            await ctx.send("اكتب `!ش اسم الأغنية` أو `!ش @Bot اسم الأغنية`.")
+            return
+
+        target_id, query = parse_mention_and_rest(raw)
+        if not query:
+            await ctx.send("اكتب اسم الأغنية أو الرابط بعد المنشن.")
+            return
+
+        async with pool.lock:
+            if target_id is not None:
+                chosen_idx = pool.find_index_by_user_id(target_id)
+                if chosen_idx is None:
+                    await ctx.send("هذا المنشن ليس لأي بوت موجود في `MUSIC_TOKENS`.")
+                    return
+                worker, vc = await join_worker_in_channel(ctx, chosen_idx, voice_channel)
+                if not worker or not vc:
+                    return
+                session = pool.sessions.get(voice_channel.id)
+                if session is None or session.bot_index != chosen_idx:
+                    session = RoomSession(bot_index=chosen_idx)
+                    pool.sessions[voice_channel.id] = session
+            else:
+                session = pool.sessions.get(voice_channel.id)
+                if session is None:
+                    chosen_idx = pool.get_free_bot_index()
+                    if chosen_idx is None:
+                        await ctx.send("كل البوتات في `MUSIC_TOKENS` مشغولة حالياً.")
+                        return
+                    worker, vc = await join_worker_in_channel(ctx, chosen_idx, voice_channel)
+                    if not worker or not vc:
+                        return
+                    session = RoomSession(bot_index=chosen_idx)
+                    pool.sessions[voice_channel.id] = session
+                    await ctx.send(f"دخل **Music #{chosen_idx + 1:02d}** إلى **{voice_channel.name}**.")
+                else:
+                    chosen_idx = session.bot_index
+                    worker = pool.bots[chosen_idx]
+                    vc = next(
+                        (c for c in worker.voice_clients if c.channel and c.channel.id == voice_channel.id),
+                        None,
+                    )
+                    if not vc or not vc.is_connected():
+                        worker, vc = await join_worker_in_channel(ctx, chosen_idx, voice_channel)
+                        if not worker or not vc:
+                            return
+
+            session.queue.append(query)
+            if not vc.is_playing() and not vc.is_paused():
+                await play_next(worker, chosen_idx, voice_channel.id, ctx.channel)
+            else:
+                await ctx.send(f"تمت إضافة المقطع إلى قائمة **Music #{chosen_idx + 1:02d}**.")
+
+    @bot.command(name="توقيف")
+    async def cmd_stop(ctx: commands.Context, *, args: str | None = None) -> None:
+        voice_channel = await require_voice_chat(ctx)
+        if not voice_channel:
+            return
+
+        target_id, _ = parse_mention_and_rest(args)
+        async with pool.lock:
+            if target_id is not None:
+                worker_index = pool.find_index_by_user_id(target_id)
+                if worker_index is None:
+                    await ctx.send("هذا المنشن ليس لأي بوت موجود في `MUSIC_TOKENS`.")
+                    return
+                await stop_worker_in_channel(ctx, worker_index, voice_channel, disconnect=False)
+                return
+
+            session = pool.sessions.get(voice_channel.id)
+            if not session:
+                await ctx.send("لا يوجد بوت نشط في هذا الروم.")
+                return
+            await stop_worker_in_channel(ctx, session.bot_index, voice_channel, disconnect=False)
 
     @bot.command(name="جمع")
     async def cmd_gather(ctx: commands.Context) -> None:
-        if not ctx.guild or not isinstance(ctx.author, discord.Member):
-            return
-        if not ctx.author.voice or not ctx.author.voice.channel:
-            await ctx.send("ادخل الروم الصوتي أولاً ثم اكتب `!جمع`.")
+        voice_channel = await require_voice_chat(ctx)
+        if not voice_channel:
             return
 
-        target_channel_id = ctx.author.voice.channel.id
         joined = 0
         failed = 0
-
         async with pool.lock:
-            for worker in pool.bots:
-                if not worker.is_ready():
-                    failed += 1
-                    continue
-
-                guild = worker.get_guild(ctx.guild.id)
-                channel = guild.get_channel(target_channel_id) if guild else None
-                if not isinstance(channel, discord.VoiceChannel):
-                    failed += 1
-                    continue
-
-                try:
-                    vc = next((c for c in worker.voice_clients if c.guild.id == ctx.guild.id), None)
-                    if vc and vc.is_connected():
-                        await vc.move_to(channel)
-                    else:
-                        await channel.connect()
+            for idx in range(len(pool.bots)):
+                worker, vc = await join_worker_in_channel(ctx, idx, voice_channel)
+                if worker and vc:
                     joined += 1
-                    await asyncio.sleep(0.8)
-                except Exception:
+                else:
                     failed += 1
+                await asyncio.sleep(0.8)
 
-        await ctx.send(f"دخل **{joined}** بوت إلى الروم (تعذر دخول **{failed}**).")
+        await ctx.send(f"دخل **{joined}** بوت إلى **{voice_channel.name}** (تعذر دخول **{failed}**).")
 
     @bot.command(name="فرق")
     async def cmd_scatter(ctx: commands.Context) -> None:
-        if not ctx.guild:
+        voice_channel = await require_voice_chat(ctx)
+        if not voice_channel:
             return
 
         left = 0
         async with pool.lock:
-            for worker in pool.bots:
-                vc = next((c for c in worker.voice_clients if c.guild.id == ctx.guild.id), None)
+            for idx, worker in enumerate(pool.bots):
+                vc = next(
+                    (c for c in worker.voice_clients if c.channel and c.channel.id == voice_channel.id),
+                    None,
+                )
                 if vc and vc.is_connected():
                     if vc.is_playing() or vc.is_paused():
                         vc.stop()
                     await vc.disconnect(force=True)
+                    pool.release_sessions_for_bot(idx)
                     left += 1
-            pool.sessions.clear()
 
-        await ctx.send(f"تم فصل **{left}** بوت من السيرفر.")
-
-    for i in range(1, MAX_INDEXED_BOTS + 1):
-        def make_play_cmd(idx_zero: int):
-            @bot.command(name=f"ش{idx_zero + 1}")
-            async def _play_indexed(ctx: commands.Context, *, query: str | None = None) -> None:
-                if not ctx.guild or not isinstance(ctx.author, discord.Member):
-                    return
-                if not ctx.author.voice or not ctx.author.voice.channel:
-                    await ctx.send("ادخل روم صوتي أولاً.")
-                    return
-                if not query:
-                    await ctx.send(f"اكتب اسم الأغنية أو الرابط بعد `!ش{idx_zero + 1}`.")
-                    return
-
-                voice_channel = ctx.author.voice.channel
-                async with pool.lock:
-                    worker, vc = await join_specific_worker(ctx, idx_zero, voice_channel)
-                    if not worker or not vc:
-                        return
-
-                    session = pool.sessions.get(voice_channel.id)
-                    if session is None or session.bot_index != idx_zero:
-                        session = RoomSession(bot_index=idx_zero)
-                        pool.sessions[voice_channel.id] = session
-
-                    session.queue.append(query)
-                    if not vc.is_playing() and not vc.is_paused():
-                        await play_next(worker, idx_zero, voice_channel.id, ctx.channel)
-                    else:
-                        await ctx.send(f"تمت إضافة المقطع إلى قائمة **Music #{idx_zero + 1:02d}**.")
-            return _play_indexed
-
-        def make_join_cmd(idx_zero: int):
-            @bot.command(name=f"دخول{idx_zero + 1}")
-            async def _join_indexed(ctx: commands.Context) -> None:
-                if not ctx.guild or not isinstance(ctx.author, discord.Member):
-                    return
-                if not ctx.author.voice or not ctx.author.voice.channel:
-                    await ctx.send("ادخل روم صوتي أولاً.")
-                    return
-
-                voice_channel = ctx.author.voice.channel
-                async with pool.lock:
-                    worker, _ = await join_specific_worker(ctx, idx_zero, voice_channel)
-                    if worker:
-                        await ctx.send(f"دخل **Music #{idx_zero + 1:02d}** إلى **{voice_channel.name}**.")
-            return _join_indexed
-
-        def make_leave_cmd(idx_zero: int):
-            @bot.command(name=f"خروج{idx_zero + 1}")
-            async def _leave_indexed(ctx: commands.Context) -> None:
-                async with pool.lock:
-                    await leave_specific_worker(ctx, idx_zero)
-            return _leave_indexed
-
-        make_play_cmd(i - 1)
-        make_join_cmd(i - 1)
-        make_leave_cmd(i - 1)
+        await ctx.send(f"تم إخراج **{left}** بوت من **{voice_channel.name}**.")
 
     return bot
 
