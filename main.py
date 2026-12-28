@@ -246,7 +246,7 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
         before_opts = (
             "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
         )
-        ffmpeg_args = "-vn -loglevel warning"
+        ffmpeg_args = "-vn"
 
         print(f"PLAY URL ({bot.user}): {url}")
         print(f"FFMPEG EXE: {ffmpeg_exe} | EXISTS: {os.path.exists(ffmpeg_exe)}")
@@ -265,7 +265,8 @@ def create_router(bots: list[commands.Bot]) -> commands.Bot:
                 before_options=before_opts,
                 options=ffmpeg_args,
             )
-            vc.play(pcm, after=after_play)
+            source = discord.PCMVolumeTransformer(pcm, volume=1.0)
+            vc.play(source, after=after_play)
         except Exception as e:
             print(f"FFMPEG LAUNCH ERR: {type(e).__name__}: {e}")
             await ctx.send(f"خطأ في تشغيل FFmpeg: `{e}`")
