@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from urllib.parse import quote
@@ -11,15 +12,16 @@ import discord
 from discord.ext import commands
 
 PREFIX = "!"
-YT_DLP_TIMEOUT = 30
+YT_DLP_TIMEOUT = 35
 DEFAULT_VOLUME = 100
 
 
 @dataclass
 class Track:
     title: str
-    url: str
+    query_or_url: str
     duration: str = "00:00"
+    local_path: str | None = None
 
 
 @dataclass
@@ -118,16 +120,18 @@ async def fetch_spotify_title(url: str) -> str | None:
         return None
 
 
-async def run_yt_dlp(target: str, extra_args: list[str] | None = None) -> Track | None:
+async def download_track_to_tmp(target: str, extra_args: list[str] | None = None) -> Track | None:
+    file_id = uuid.uuid4().hex
+    out_template = f"/tmp/music_{file_id}.%(ext)s"
     cmd = [
         "yt-dlp",
         "-f",
-        "bestaudio[ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
+        "bestaudio[ext=m4a]/bestaudio/best",
         "--no-playlist",
         "--no-warnings",
-        "--dump-single-json",
-        "--user-agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "--print-json",
+        "-o",
+        out_template,
     ]
     if extra_args:
         cmd.extend(extra_args)
@@ -144,28 +148,32 @@ async def run_yt_dlp(target: str, extra_args: list[str] | None = None) -> Track 
         proc.kill()
         return None
 
-    raw = out.decode("utf-8", errors="ignore").strip()
-    if not raw:
+    lines = [x.strip() for x in out.decode("utf-8", errors="ignore").splitlines() if x.strip()]
+    if not lines:
         err_text = err.decode("utf-8", errors="ignore").strip()
         if err_text:
             print(f"YT-DLP ERR ({target}): {err_text[-300:]}")
         return None
 
     try:
-        data = json.loads(raw)
-        if "entries" in data and data["entries"]:
-            data = data["entries"][0]
-        url = data.get("url")
-        if not url:
-            return None
+        data = json.loads(lines[-1])
         title = str(data.get("title") or target).strip()
         duration = format_duration(data.get("duration"))
-        return Track(title=title, url=url, duration=duration)
-    except Exception:
+        downloaded_file = None
+        for fname in os.listdir("/tmp"):
+            if fname.startswith(f"music_{file_id}."):
+                downloaded_file = os.path.join("/tmp", fname)
+                break
+        if not downloaded_file or not os.path.exists(downloaded_file) or os.path.getsize(downloaded_file) == 0:
+            return None
+        print(f"DOWNLOADED: {downloaded_file} ({os.path.getsize(downloaded_file)} bytes)")
+        return Track(title=title, query_or_url=target, duration=duration, local_path=downloaded_file)
+    except Exception as e:
+        print(f"PARSE ERR: {e}")
         return None
 
 
-async def resolve_track(query: str) -> Track:
+async def resolve_and_download(query: str) -> Track:
     cleaned = query.strip()
 
     if "open.spotify.com" in cleaned:
@@ -176,23 +184,31 @@ async def resolve_track(query: str) -> Track:
         )
 
     if re.match(r"^https?://", cleaned):
-        track = await run_yt_dlp(cleaned)
+        track = await download_track_to_tmp(cleaned)
         if track:
             return track
-        raise RuntimeError("Unable to extract audio from URL.")
+        raise RuntimeError("Unable to download audio from URL.")
 
-    yt_track = await run_yt_dlp(
+    yt_track = await download_track_to_tmp(
         f"ytsearch1:{cleaned}",
         extra_args=["--extractor-args", "youtube:player_client=android,web"],
     )
     if yt_track:
         return yt_track
 
-    sc_track = await run_yt_dlp(f"scsearch1:{cleaned}")
+    sc_track = await download_track_to_tmp(f"scsearch1:{cleaned}")
     if sc_track:
         return sc_track
 
     raise RuntimeError("Unable to resolve track from YouTube or SoundCloud.")
+
+
+def cleanup_file(path: str | None) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
 
 
 def build_now_playing_embed(state: PlayerState, bot_name: str) -> discord.Embed:
@@ -287,17 +303,23 @@ class RouterControls:
             return
 
         track = state.queue.popleft()
+        if not track.local_path or not os.path.exists(track.local_path):
+            try:
+                track = await resolve_and_download(track.query_or_url)
+            except Exception as e:
+                print(f"RE-DOWNLOAD ERR: {e}")
+                await self.start_track(channel_id, guild_id)
+                return
+
         state.current = track
-
-        before_opts = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
-        ffmpeg_args = "-vn"
-
-        print(f"PLAY URL ({bot.user}): {track.url}")
 
         def after_play(err: Exception | None) -> None:
             print(f"AFTER PLAY ({bot.user}): {err!r}")
-            if state.loop and state.current:
-                state.queue.appendleft(state.current)
+            finished = state.current
+            if state.loop and finished:
+                state.queue.appendleft(finished)
+            elif finished:
+                cleanup_file(finished.local_path)
             fut = asyncio.run_coroutine_threadsafe(
                 self.start_track(channel_id, guild_id),
                 bot.loop,
@@ -308,10 +330,9 @@ class RouterControls:
                 pass
 
         pcm = discord.FFmpegPCMAudio(
-            track.url,
+            track.local_path,
             executable=self.ffmpeg_exe,
-            before_options=before_opts,
-            options=ffmpeg_args,
+            options="-vn",
         )
         gain = min(max((state.volume / 100.0) * 1.25, 0.0), 2.0)
         source = discord.PCMVolumeTransformer(pcm, volume=gain)
@@ -365,7 +386,11 @@ class RouterControls:
         if not state:
             await interaction.response.send_message(embed=build_no_queue_embed(), ephemeral=True)
             return
+        for t in state.queue:
+            cleanup_file(t.local_path)
         state.queue.clear()
+        if state.current:
+            cleanup_file(state.current.local_path)
         state.current = None
         vc = self.get_vc(state.bot_index, interaction.guild.id)
         if vc and (vc.is_playing() or vc.is_paused()):
@@ -452,7 +477,7 @@ def create_router(
             return
 
         try:
-            track = await resolve_track(query)
+            track = await resolve_and_download(query)
         except Exception as e:
             await ctx.send(f"Error: {e}")
             return
@@ -474,7 +499,11 @@ def create_router(
         idx, _ = pick_bot_index(bots, states, ctx, raw)
         state = states.get(vc_ch.id)
         if state:
+            for t in state.queue:
+                cleanup_file(t.local_path)
             state.queue.clear()
+            if state.current:
+                cleanup_file(state.current.local_path)
             state.current = None
         vc = next((c for c in bots[idx].voice_clients if c.guild.id == ctx.guild.id), None)
         if vc and (vc.is_playing() or vc.is_paused()):
@@ -494,7 +523,12 @@ def create_router(
             if vc.is_playing() or vc.is_paused():
                 vc.stop()
             await vc.disconnect(force=True)
-            states.pop(vc_ch.id, None)
+            old = states.pop(vc_ch.id, None)
+            if old:
+                for t in old.queue:
+                    cleanup_file(t.local_path)
+                if old.current:
+                    cleanup_file(old.current.local_path)
             await ctx.send(f"Disconnected **{bots[idx].user.display_name}**.")
         else:
             await ctx.send(embed=build_no_queue_embed())
