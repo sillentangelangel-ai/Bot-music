@@ -3,6 +3,7 @@ import os
 import re
 from collections import deque
 from dataclasses import dataclass, field
+from aiohttp import web
 import discord
 from discord.ext import commands
 
@@ -28,10 +29,6 @@ def is_url(text: str) -> bool:
 
 
 async def resolve_audio_query(query: str) -> tuple[str, str]:
-    """
-    يرجع (عنوان_العرض, رابط_أو_مسار_البث).
-    يدعم روابط يوتيوب/بحث يوتيوب عبر yt-dlp؛ ولروابط سبوتيفاي يحوّلها إلى بحث نصي إذا لم يتوفر رابط مباشر.
-    """
     cleaned = query.strip()
     if "open.spotify.com" in cleaned:
         slug = cleaned.split("?")[0].rstrip("/").split("/")[-1]
@@ -58,7 +55,11 @@ async def resolve_audio_query(query: str) -> tuple[str, str]:
         proc.kill()
         raise RuntimeError("انتهت مهلة البحث عن المقطع.")
 
-    lines = [line.strip() for line in stdout.decode("utf-8", errors="ignore").splitlines() if line.strip()]
+    lines = [
+        line.strip()
+        for line in stdout.decode("utf-8", errors="ignore").splitlines()
+        if line.strip()
+    ]
     if len(lines) < 2:
         raise RuntimeError("تعذر استخراج رابط الصوت للمقطع المطلوب.")
     return lines[0], lines[1]
@@ -77,12 +78,6 @@ class MusicPool:
                 return idx
         return None
 
-    def get_session_by_bot(self, bot_index: int) -> tuple[int, RoomSession] | None:
-        for ch_id, session in self.sessions.items():
-            if session.bot_index == bot_index:
-                return ch_id, session
-        return None
-
     def release_channel(self, channel_id: int) -> None:
         self.sessions.pop(channel_id, None)
 
@@ -90,13 +85,20 @@ class MusicPool:
 pool = MusicPool()
 
 
-async def play_next(bot: commands.Bot, bot_index: int, channel_id: int, text_channel: discord.abc.Messageable) -> None:
+async def play_next(
+    bot: commands.Bot,
+    bot_index: int,
+    channel_id: int,
+    text_channel: discord.abc.Messageable,
+) -> None:
     session = pool.sessions.get(channel_id)
     if not session:
         return
 
-    guild = bot.get_guild(0)
-    vc = next((client for client in bot.voice_clients if client.channel and client.channel.id == channel_id), None)
+    vc = next(
+        (client for client in bot.voice_clients if client.channel and client.channel.id == channel_id),
+        None,
+    )
     if not vc or not vc.is_connected():
         pool.release_channel(channel_id)
         return
@@ -191,7 +193,10 @@ def create_bot(bot_index: int, is_router: bool) -> commands.Bot:
 
             session.queue.append(query)
             worker = pool.bots[session.bot_index]
-            vc = next((c for c in worker.voice_clients if c.channel and c.channel.id == voice_channel.id), None)
+            vc = next(
+                (c for c in worker.voice_clients if c.channel and c.channel.id == voice_channel.id),
+                None,
+            )
             if vc and not vc.is_playing() and not vc.is_paused():
                 await play_next(worker, session.bot_index, voice_channel.id, ctx.channel)
             else:
@@ -213,7 +218,10 @@ def create_bot(bot_index: int, is_router: bool) -> commands.Bot:
                 return
 
             worker = pool.bots[session.bot_index]
-            vc = next((c for c in worker.voice_clients if c.channel and c.channel.id == voice_channel.id), None)
+            vc = next(
+                (c for c in worker.voice_clients if c.channel and c.channel.id == voice_channel.id),
+                None,
+            )
             session.queue.clear()
             session.current = None
             if vc:
@@ -225,10 +233,29 @@ def create_bot(bot_index: int, is_router: bool) -> commands.Bot:
     return bot
 
 
+async def start_health_server() -> None:
+    app = web.Application()
+
+    async def health(request: web.Request) -> web.Response:
+        return web.Response(text="OK")
+
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"Health server running on port {port}")
+
+
 async def main() -> None:
     tokens = load_tokens()
     if not tokens:
         raise RuntimeError("ضع التوكنات في متغير البيئة MUSIC_TOKENS مفصولة بفاصلة.")
+
+    asyncio.create_task(start_health_server())
 
     tasks: list[asyncio.Task] = []
     for idx, token in enumerate(tokens):
