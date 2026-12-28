@@ -38,6 +38,14 @@ def parse_mention_and_rest(raw: str | None) -> tuple[int | None, str]:
     return int(match.group(1)), (match.group(2) or "").strip()
 
 
+def get_mentioned_user_id(ctx: commands.Context, raw: str | None) -> tuple[int | None, str]:
+    if ctx.message.mentions:
+        target_id = ctx.message.mentions[0].id
+        rest = re.sub(r"<@!?\d+>", "", raw or "", count=1).strip()
+        return target_id, rest
+    return parse_mention_and_rest(raw)
+
+
 async def resolve_audio_query(query: str) -> tuple[str, str]:
     cleaned = query.strip()
     if "open.spotify.com" in cleaned:
@@ -258,7 +266,7 @@ def create_bot(bot_index: int, is_router: bool) -> commands.Bot:
         if not voice_channel:
             return
 
-        target_id, _ = parse_mention_and_rest(args)
+        target_id, _ = get_mentioned_user_id(ctx, args)
         if target_id is None:
             await ctx.send("منشن البوت بعد الأمر، مثال: `!دخول @Bot`")
             return
@@ -279,7 +287,7 @@ def create_bot(bot_index: int, is_router: bool) -> commands.Bot:
         if not voice_channel:
             return
 
-        target_id, _ = parse_mention_and_rest(args)
+        target_id, _ = get_mentioned_user_id(ctx, args)
         if target_id is None:
             await ctx.send("منشن البوت بعد الأمر، مثال: `!خروج @Bot`")
             return
@@ -301,7 +309,7 @@ def create_bot(bot_index: int, is_router: bool) -> commands.Bot:
             await ctx.send("اكتب `!ش اسم الأغنية` أو `!ش @Bot اسم الأغنية`.")
             return
 
-        target_id, query = parse_mention_and_rest(raw)
+        target_id, query = get_mentioned_user_id(ctx, raw)
         if not query:
             await ctx.send("اكتب اسم الأغنية أو الرابط بعد المنشن.")
             return
@@ -356,7 +364,7 @@ def create_bot(bot_index: int, is_router: bool) -> commands.Bot:
         if not voice_channel:
             return
 
-        target_id, _ = parse_mention_and_rest(args)
+        target_id, _ = get_mentioned_user_id(ctx, args)
         async with pool.lock:
             if target_id is not None:
                 worker_index = pool.find_index_by_user_id(target_id)
