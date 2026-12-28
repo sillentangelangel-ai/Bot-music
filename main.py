@@ -181,7 +181,6 @@ async def resolve_track(query: str) -> Track:
             return track
         raise RuntimeError("Unable to extract audio from URL.")
 
-    # YouTube اولاً حسب الطلب
     yt_track = await run_yt_dlp(
         f"ytsearch1:{cleaned}",
         extra_args=["--extractor-args", "youtube:player_client=android,web"],
@@ -189,7 +188,6 @@ async def resolve_track(query: str) -> Track:
     if yt_track:
         return yt_track
 
-    # احتياط SoundCloud اذا تعذر YouTube
     sc_track = await run_yt_dlp(f"scsearch1:{cleaned}")
     if sc_track:
         return sc_track
@@ -292,12 +290,12 @@ class RouterControls:
         state.current = track
 
         before_opts = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
-        # رفع مستوى الصوت بشكل نظيف مع الحفاظ على التوافق الكامل مع discord.py
-        ffmpeg_args = "-vn -af loudnorm=I=-14:TP=-1.5:LRA=11"
+        ffmpeg_args = "-vn"
+
+        print(f"PLAY URL ({bot.user}): {track.url}")
 
         def after_play(err: Exception | None) -> None:
-            if err:
-                print(f"AFTER PLAY ({bot.user}): {err!r}")
+            print(f"AFTER PLAY ({bot.user}): {err!r}")
             if state.loop and state.current:
                 state.queue.appendleft(state.current)
             fut = asyncio.run_coroutine_threadsafe(
@@ -315,7 +313,7 @@ class RouterControls:
             before_options=before_opts,
             options=ffmpeg_args,
         )
-        gain = (state.volume / 100.0) * 1.25
+        gain = min(max((state.volume / 100.0) * 1.25, 0.0), 2.0)
         source = discord.PCMVolumeTransformer(pcm, volume=gain)
         vc.play(source, after=after_play)
 
@@ -513,7 +511,7 @@ def create_router(
         state.volume = value
         vc = next((c for c in bots[state.bot_index].voice_clients if c.guild.id == ctx.guild.id), None)
         if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
-            vc.source.volume = (value / 100.0) * 1.25
+            vc.source.volume = min(max((value / 100.0) * 1.25, 0.0), 2.0)
         await ctx.send(embed=build_volume_embed(state.volume, valid=True))
 
     @router.command(name="تكرار")
