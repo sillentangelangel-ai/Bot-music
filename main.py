@@ -3,6 +3,8 @@ import json
 import os
 import re
 import shutil
+from collections import deque
+from dataclasses import dataclass, field
 from urllib.parse import quote
 from aiohttp import web
 import discord
@@ -10,6 +12,25 @@ from discord.ext import commands
 
 PREFIX = "!"
 YT_DLP_TIMEOUT = 30
+DEFAULT_VOLUME = 100
+
+
+@dataclass
+class Track:
+    title: str
+    url: str
+    duration: str = "00:00"
+
+
+@dataclass
+class PlayerState:
+    bot_index: int
+    queue: deque[Track] = field(default_factory=deque)
+    current: Track | None = None
+    volume: int = DEFAULT_VOLUME
+    loop: bool = False
+    text_channel_id: int | None = None
+    panel_message: discord.Message | None = None
 
 
 def load_tokens() -> list[str]:
@@ -32,36 +53,49 @@ def get_ffmpeg_executable() -> str:
         return "ffmpeg"
 
 
-def pick_bot(
-    bots: list[commands.Bot], ctx: commands.Context, raw: str | None
-) -> tuple[commands.Bot | None, str]:
+def format_duration(seconds: float | int | None) -> str:
+    if not seconds:
+        return "00:00"
+    total = int(seconds)
+    mins, secs = divmod(total, 60)
+    hours, mins = divmod(mins, 60)
+    if hours:
+        return f"{hours:02d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
+
+
+def pick_bot_index(
+    bots: list[commands.Bot],
+    states: dict[int, PlayerState],
+    ctx: commands.Context,
+    raw: str | None,
+) -> tuple[int, str]:
     text = (raw or "").strip()
 
     if ctx.message.mentions:
         target_id = ctx.message.mentions[0].id
         rest = re.sub(r"<@!?\d+>", "", text, count=1).strip()
-        for b in bots:
+        for idx, b in enumerate(bots):
             if b.user and b.user.id == target_id:
-                return b, rest
-        return bots[0], rest
+                return idx, rest
+        return 0, rest
 
     m = re.match(r"^(\d+)(?:\s+(.*))?$", text)
     if m:
         idx = int(m.group(1)) - 1
         rest = (m.group(2) or "").strip()
         if 0 <= idx < len(bots):
-            return bots[idx], rest
+            return idx, rest
 
     vc_id = (
         ctx.author.voice.channel.id
         if ctx.author and ctx.author.voice and ctx.author.voice.channel
         else None
     )
-    if vc_id:
-        for b in bots:
-            if any(c.channel and c.channel.id == vc_id for c in b.voice_clients):
-                return b, text
-    return bots[0], text
+    if vc_id and vc_id in states:
+        return states[vc_id].bot_index, text
+
+    return 0, text
 
 
 async def fetch_spotify_title(url: str) -> str | None:
@@ -84,19 +118,16 @@ async def fetch_spotify_title(url: str) -> str | None:
         return None
 
 
-async def run_yt_dlp(
-    target: str, extra_args: list[str] | None = None
-) -> tuple[str, str] | None:
+async def run_yt_dlp(target: str, extra_args: list[str] | None = None) -> Track | None:
     cmd = [
         "yt-dlp",
         "-f",
         "bestaudio[ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
         "--no-playlist",
         "--no-warnings",
+        "--dump-single-json",
         "--user-agent",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "--print",
-        "%(title)s\n%(url)s",
     ]
     if extra_args:
         cmd.extend(extra_args)
@@ -113,21 +144,28 @@ async def run_yt_dlp(
         proc.kill()
         return None
 
-    lines = [
-        x.strip()
-        for x in out.decode("utf-8", errors="ignore").splitlines()
-        if x.strip()
-    ]
-    if len(lines) >= 2 and lines[1].startswith("http"):
-        return lines[0], lines[1]
+    raw = out.decode("utf-8", errors="ignore").strip()
+    if not raw:
+        err_text = err.decode("utf-8", errors="ignore").strip()
+        if err_text:
+            print(f"YT-DLP ERR ({target}): {err_text[-300:]}")
+        return None
 
-    err_text = err.decode("utf-8", errors="ignore").strip()
-    if err_text:
-        print(f"YT-DLP ERR ({target}): {err_text[-300:]}")
-    return None
+    try:
+        data = json.loads(raw)
+        if "entries" in data and data["entries"]:
+            data = data["entries"][0]
+        url = data.get("url")
+        if not url:
+            return None
+        title = str(data.get("title") or target).strip()
+        duration = format_duration(data.get("duration"))
+        return Track(title=title, url=url, duration=duration)
+    except Exception:
+        return None
 
 
-async def resolve_audio(query: str) -> tuple[str, str]:
+async def resolve_track(query: str) -> Track:
     cleaned = query.strip()
 
     if "open.spotify.com" in cleaned:
@@ -138,173 +176,354 @@ async def resolve_audio(query: str) -> tuple[str, str]:
         )
 
     if re.match(r"^https?://", cleaned):
-        res = await run_yt_dlp(cleaned)
-        if res:
-            return res
-        raise RuntimeError("تعذر استخراج الصوت من الرابط المباشر.")
+        track = await run_yt_dlp(cleaned)
+        if track:
+            return track
+        raise RuntimeError("Unable to extract audio from URL.")
 
-    sc_res = await run_yt_dlp(f"scsearch1:{cleaned}")
-    if sc_res:
-        return sc_res
-
-    yt_res = await run_yt_dlp(
+    # YouTube اولاً حسب الطلب
+    yt_track = await run_yt_dlp(
         f"ytsearch1:{cleaned}",
         extra_args=["--extractor-args", "youtube:player_client=android,web"],
     )
-    if yt_res:
-        return yt_res
+    if yt_track:
+        return yt_track
 
-    raise RuntimeError("تعذر جلب الصوت من SoundCloud أو YouTube.")
+    # احتياط SoundCloud اذا تعذر YouTube
+    sc_track = await run_yt_dlp(f"scsearch1:{cleaned}")
+    if sc_track:
+        return sc_track
+
+    raise RuntimeError("Unable to resolve track from YouTube or SoundCloud.")
 
 
-def create_router(bots: list[commands.Bot]) -> commands.Bot:
+def build_now_playing_embed(state: PlayerState, bot_name: str) -> discord.Embed:
+    track = state.current
+    title = track.title if track else "No Track"
+    duration = track.duration if track else "00:00"
+    loop_label = "Enabled" if state.loop else "Disabled"
+
+    embed = discord.Embed(
+        title="Now Playing",
+        description=f"**{title}**",
+        color=0x2B2D31,
+    )
+    embed.add_field(
+        name="Status",
+        value=f"Volume: `{state.volume}`  •  Loop: `{loop_label}`  •  `{duration}`",
+        inline=False,
+    )
+    embed.set_footer(text=bot_name)
+    return embed
+
+
+def build_no_queue_embed() -> discord.Embed:
+    return discord.Embed(
+        title="No Queue",
+        description="Queue is currently empty. Add some tracks first",
+        color=0x2B2D31,
+    )
+
+
+def build_volume_embed(volume: int, valid: bool = True) -> discord.Embed:
+    desc = (
+        f"Current Volume: `{volume}`"
+        if valid
+        else f"Please provide a valid volume between 0 and 150.\nCurrent Volume: `{volume}`"
+    )
+    return discord.Embed(title="Volume", description=desc, color=0x2B2D31)
+
+
+class MusicControlsView(discord.ui.View):
+    def __init__(self, router_controls: "RouterControls", channel_id: int) -> None:
+        super().__init__(timeout=None)
+        self.router_controls = router_controls
+        self.channel_id = channel_id
+
+    @discord.ui.button(label="Pause / Resume", style=discord.ButtonStyle.secondary)
+    async def toggle_pause(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.router_controls.handle_toggle_pause(interaction, self.channel_id)
+
+    @discord.ui.button(label="Skip", style=discord.ButtonStyle.secondary)
+    async def skip_track(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.router_controls.handle_skip(interaction, self.channel_id)
+
+    @discord.ui.button(label="Stop", style=discord.ButtonStyle.danger)
+    async def stop_player(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.router_controls.handle_stop(interaction, self.channel_id)
+
+    @discord.ui.button(label="Open Music Controls", style=discord.ButtonStyle.secondary, row=1)
+    async def open_controls(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.router_controls.handle_open_controls(interaction, self.channel_id)
+
+
+class RouterControls:
+    def __init__(
+        self,
+        bots: list[commands.Bot],
+        states: dict[int, PlayerState],
+        ffmpeg_exe: str,
+    ) -> None:
+        self.bots = bots
+        self.states = states
+        self.ffmpeg_exe = ffmpeg_exe
+
+    def get_vc(self, bot_index: int, guild_id: int) -> discord.VoiceClient | None:
+        bot = self.bots[bot_index]
+        return next((c for c in bot.voice_clients if c.guild.id == guild_id), None)
+
+    async def start_track(self, channel_id: int, guild_id: int) -> None:
+        state = self.states.get(channel_id)
+        if not state:
+            return
+        bot = self.bots[state.bot_index]
+        vc = self.get_vc(state.bot_index, guild_id)
+        if not vc or not vc.is_connected():
+            return
+
+        if not state.queue:
+            state.current = None
+            text_ch = bot.get_channel(channel_id)
+            if isinstance(text_ch, discord.abc.Messageable):
+                await text_ch.send(embed=build_no_queue_embed(), delete_after=15)
+            return
+
+        track = state.queue.popleft()
+        state.current = track
+
+        before_opts = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+        # رفع مستوى الصوت بشكل نظيف مع الحفاظ على التوافق الكامل مع discord.py
+        ffmpeg_args = "-vn -af loudnorm=I=-14:TP=-1.5:LRA=11"
+
+        def after_play(err: Exception | None) -> None:
+            if err:
+                print(f"AFTER PLAY ({bot.user}): {err!r}")
+            if state.loop and state.current:
+                state.queue.appendleft(state.current)
+            fut = asyncio.run_coroutine_threadsafe(
+                self.start_track(channel_id, guild_id),
+                bot.loop,
+            )
+            try:
+                fut.result(timeout=5)
+            except Exception:
+                pass
+
+        pcm = discord.FFmpegPCMAudio(
+            track.url,
+            executable=self.ffmpeg_exe,
+            before_options=before_opts,
+            options=ffmpeg_args,
+        )
+        gain = (state.volume / 100.0) * 1.25
+        source = discord.PCMVolumeTransformer(pcm, volume=gain)
+        vc.play(source, after=after_play)
+
+        text_ch = bot.get_channel(channel_id)
+        if isinstance(text_ch, discord.abc.Messageable):
+            view = MusicControlsView(self, channel_id)
+            embed = build_now_playing_embed(state, bot.user.display_name if bot.user else "Music")
+            state.panel_message = await text_ch.send(embed=embed, view=view)
+
+    async def handle_toggle_pause(self, interaction: discord.Interaction, channel_id: int) -> None:
+        if not interaction.guild:
+            return
+        state = self.states.get(channel_id)
+        if not state:
+            await interaction.response.send_message(embed=build_no_queue_embed(), ephemeral=True)
+            return
+        vc = self.get_vc(state.bot_index, interaction.guild.id)
+        if not vc:
+            await interaction.response.send_message(embed=build_no_queue_embed(), ephemeral=True)
+            return
+        if vc.is_playing():
+            vc.pause()
+            await interaction.response.send_message("Paused", ephemeral=True)
+        elif vc.is_paused():
+            vc.resume()
+            await interaction.response.send_message("Resumed", ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=build_no_queue_embed(), ephemeral=True)
+
+    async def handle_skip(self, interaction: discord.Interaction, channel_id: int) -> None:
+        if not interaction.guild:
+            return
+        state = self.states.get(channel_id)
+        if not state:
+            await interaction.response.send_message(embed=build_no_queue_embed(), ephemeral=True)
+            return
+        vc = self.get_vc(state.bot_index, interaction.guild.id)
+        if vc and (vc.is_playing() or vc.is_paused()):
+            state.loop = False
+            vc.stop()
+            await interaction.response.send_message("Skipped", ephemeral=True)
+        else:
+            await interaction.response.send_message(embed=build_no_queue_embed(), ephemeral=True)
+
+    async def handle_stop(self, interaction: discord.Interaction, channel_id: int) -> None:
+        if not interaction.guild:
+            return
+        state = self.states.get(channel_id)
+        if not state:
+            await interaction.response.send_message(embed=build_no_queue_embed(), ephemeral=True)
+            return
+        state.queue.clear()
+        state.current = None
+        vc = self.get_vc(state.bot_index, interaction.guild.id)
+        if vc and (vc.is_playing() or vc.is_paused()):
+            vc.stop()
+        await interaction.response.send_message("Stopped", ephemeral=True)
+
+    async def handle_open_controls(self, interaction: discord.Interaction, channel_id: int) -> None:
+        state = self.states.get(channel_id)
+        if not state or not state.current:
+            await interaction.response.send_message(embed=build_no_queue_embed(), ephemeral=True)
+            return
+        bot = self.bots[state.bot_index]
+        embed = build_now_playing_embed(state, bot.user.display_name if bot.user else "Music")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+def create_router(
+    bots: list[commands.Bot],
+    states: dict[int, PlayerState],
+    ffmpeg_exe: str,
+) -> commands.Bot:
     intents = discord.Intents.default()
     intents.message_content = True
     intents.voice_states = True
 
     router = commands.Bot(command_prefix=PREFIX, intents=intents)
-    ffmpeg_exe = get_ffmpeg_executable()
+    controls = RouterControls(bots, states, ffmpeg_exe)
 
-    async def get_voice_chat(ctx: commands.Context) -> discord.VoiceChannel | None:
+    async def require_voice_chat(ctx: commands.Context) -> discord.VoiceChannel | None:
         if not ctx.guild or not isinstance(ctx.author, discord.Member):
             return None
         vc_state = ctx.author.voice
         if not vc_state or not isinstance(vc_state.channel, discord.VoiceChannel):
-            await ctx.send("ادخل روم صوتي أولاً.")
+            await ctx.send("Join a voice channel first.")
             return None
         if ctx.channel.id != vc_state.channel.id:
-            await ctx.send(f"اكتب الأمر داخل شات **{vc_state.channel.name}** فقط.")
+            await ctx.send(f"Use commands inside **{vc_state.channel.name}** chat only.")
             return None
         return vc_state.channel
 
-    async def connect_bot(
-        bot: commands.Bot,
-        guild_id: int,
-        vc_id: int,
-        ctx: commands.Context,
-    ) -> discord.VoiceClient | None:
+    async def connect_bot(bot_index: int, guild_id: int, vc_id: int) -> discord.VoiceClient | None:
+        bot = bots[bot_index]
         guild = bot.get_guild(guild_id)
         ch = guild.get_channel(vc_id) if guild else None
         if not isinstance(ch, discord.VoiceChannel):
-            await ctx.send("ما لقيت الروم الصوتي للبوت.")
             return None
-        try:
-            vc = next((c for c in bot.voice_clients if c.guild.id == guild_id), None)
-            if vc and vc.is_connected():
-                if vc.channel.id != vc_id:
-                    await vc.move_to(ch)
-                return vc
-            return await ch.connect(timeout=15.0, reconnect=True)
-        except Exception as e:
-            print(f"CONNECT ERROR: {type(e).__name__}: {e}")
-            await ctx.send(f"فشل الدخول: `{type(e).__name__}: {e}`")
-            return None
+        vc = next((c for c in bot.voice_clients if c.guild.id == guild_id), None)
+        if vc and vc.is_connected():
+            if vc.channel.id != vc_id:
+                await vc.move_to(ch)
+            return vc
+        return await ch.connect(timeout=15.0, reconnect=True)
 
     @router.event
     async def on_ready() -> None:
-        print(
-            f"Router ready: {router.user} ({router.user.id}) | ffmpeg={ffmpeg_exe}"
-        )
+        print(f"Router ready: {router.user} ({router.user.id}) | ffmpeg={ffmpeg_exe}")
 
     @router.command(name="دخول")
     async def cmd_join(ctx: commands.Context, *, raw: str | None = None) -> None:
-        vc_ch = await get_voice_chat(ctx)
+        vc_ch = await require_voice_chat(ctx)
         if not vc_ch:
             return
-        bot, _ = pick_bot(bots, ctx, raw)
-        if not bot or not bot.is_ready():
-            await ctx.send("البوت غير جاهز.")
-            return
-        vc = await connect_bot(bot, ctx.guild.id, vc_ch.id, ctx)
+        idx, _ = pick_bot_index(bots, states, ctx, raw)
+        vc = await connect_bot(idx, ctx.guild.id, vc_ch.id)
         if not vc:
+            await ctx.send("Failed to join voice channel.")
             return
-        await ctx.send(f"دخل **{bot.user.display_name}**.")
+        state = states.setdefault(vc_ch.id, PlayerState(bot_index=idx, text_channel_id=vc_ch.id))
+        state.bot_index = idx
+        await ctx.send(f"Joined **{bots[idx].user.display_name}**.")
 
     @router.command(name="ش")
     async def cmd_play(ctx: commands.Context, *, raw: str | None = None) -> None:
-        vc_ch = await get_voice_chat(ctx)
+        vc_ch = await require_voice_chat(ctx)
         if not vc_ch:
             return
-        bot, query = pick_bot(bots, ctx, raw)
+        idx, query = pick_bot_index(bots, states, ctx, raw)
         if not query:
-            await ctx.send("اكتب اسم الأغنية بعد `!ش`.")
+            await ctx.send("Provide a song name or link after `!ش`.")
             return
-        if not bot or not bot.is_ready():
-            await ctx.send("البوت غير جاهز.")
-            return
-        vc = await connect_bot(bot, ctx.guild.id, vc_ch.id, ctx)
+        vc = await connect_bot(idx, ctx.guild.id, vc_ch.id)
         if not vc:
+            await ctx.send("Failed to join voice channel.")
             return
-        try:
-            title, url = await resolve_audio(query)
-        except Exception as e:
-            await ctx.send(f"خطأ: {e}")
-            return
-        if vc.is_playing() or vc.is_paused():
-            vc.stop()
-
-        before_opts = (
-            "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
-        )
-        ffmpeg_args = "-vn"
-
-        print(f"PLAY URL ({bot.user}): {url}")
-        print(f"FFMPEG EXE: {ffmpeg_exe} | EXISTS: {os.path.exists(ffmpeg_exe)}")
-
-        def after_play(err: Exception | None) -> None:
-            print(f"AFTER PLAY ({bot.user}): err={err!r}")
-            if err:
-                asyncio.run_coroutine_threadsafe(
-                    ctx.send(f"انقطع الصوت: `{err}`"), bot.loop
-                )
 
         try:
-            pcm = discord.FFmpegPCMAudio(
-                url,
-                executable=ffmpeg_exe,
-                before_options=before_opts,
-                options=ffmpeg_args,
-            )
-            source = discord.PCMVolumeTransformer(pcm, volume=1.0)
-            vc.play(source, after=after_play)
+            track = await resolve_track(query)
         except Exception as e:
-            print(f"FFMPEG LAUNCH ERR: {type(e).__name__}: {e}")
-            await ctx.send(f"خطأ في تشغيل FFmpeg: `{e}`")
+            await ctx.send(f"Error: {e}")
             return
 
-        await ctx.send(f"شغّلت **{title}** عبر **{bot.user.display_name}**.")
+        state = states.setdefault(vc_ch.id, PlayerState(bot_index=idx, text_channel_id=vc_ch.id))
+        state.bot_index = idx
+        state.queue.append(track)
+
+        if not vc.is_playing() and not vc.is_paused():
+            await controls.start_track(vc_ch.id, ctx.guild.id)
+        else:
+            await ctx.send(f"Added **{track.title}** to queue.")
 
     @router.command(name="توقيف")
     async def cmd_stop(ctx: commands.Context, *, raw: str | None = None) -> None:
-        vc_ch = await get_voice_chat(ctx)
+        vc_ch = await require_voice_chat(ctx)
         if not vc_ch:
             return
-        bot, _ = pick_bot(bots, ctx, raw)
-        if not bot:
-            return
-        vc = next((c for c in bot.voice_clients if c.guild.id == ctx.guild.id), None)
+        idx, _ = pick_bot_index(bots, states, ctx, raw)
+        state = states.get(vc_ch.id)
+        if state:
+            state.queue.clear()
+            state.current = None
+        vc = next((c for c in bots[idx].voice_clients if c.guild.id == ctx.guild.id), None)
         if vc and (vc.is_playing() or vc.is_paused()):
             vc.stop()
-            await ctx.send(f"تم إيقاف التشغيل في **{bot.user.display_name}**.")
+            await ctx.send("Stopped.")
         else:
-            await ctx.send("ما فيه صوت شغال.")
+            await ctx.send(embed=build_no_queue_embed())
 
     @router.command(name="خروج")
     async def cmd_leave(ctx: commands.Context, *, raw: str | None = None) -> None:
-        vc_ch = await get_voice_chat(ctx)
+        vc_ch = await require_voice_chat(ctx)
         if not vc_ch:
             return
-        bot, _ = pick_bot(bots, ctx, raw)
-        if not bot:
-            return
-        vc = next((c for c in bot.voice_clients if c.guild.id == ctx.guild.id), None)
+        idx, _ = pick_bot_index(bots, states, ctx, raw)
+        vc = next((c for c in bots[idx].voice_clients if c.guild.id == ctx.guild.id), None)
         if vc and vc.is_connected():
             if vc.is_playing() or vc.is_paused():
                 vc.stop()
             await vc.disconnect(force=True)
-            await ctx.send(f"طلع **{bot.user.display_name}**.")
+            states.pop(vc_ch.id, None)
+            await ctx.send(f"Disconnected **{bots[idx].user.display_name}**.")
         else:
-            await ctx.send("البوت مو داخل الروم.")
+            await ctx.send(embed=build_no_queue_embed())
+
+    @router.command(name="صوت")
+    async def cmd_volume(ctx: commands.Context, value: int | None = None) -> None:
+        vc_ch = await require_voice_chat(ctx)
+        if not vc_ch:
+            return
+        state = states.setdefault(vc_ch.id, PlayerState(bot_index=0, text_channel_id=vc_ch.id))
+        if value is None or not (0 <= value <= 150):
+            await ctx.send(embed=build_volume_embed(state.volume, valid=False))
+            return
+        state.volume = value
+        vc = next((c for c in bots[state.bot_index].voice_clients if c.guild.id == ctx.guild.id), None)
+        if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
+            vc.source.volume = (value / 100.0) * 1.25
+        await ctx.send(embed=build_volume_embed(state.volume, valid=True))
+
+    @router.command(name="تكرار")
+    async def cmd_loop(ctx: commands.Context) -> None:
+        vc_ch = await require_voice_chat(ctx)
+        if not vc_ch:
+            return
+        state = states.setdefault(vc_ch.id, PlayerState(bot_index=0, text_channel_id=vc_ch.id))
+        state.loop = not state.loop
+        await ctx.send(f"Loop: `{'Enabled' if state.loop else 'Disabled'}`")
 
     return router
 
@@ -334,16 +553,16 @@ async def start_health() -> None:
 async def main() -> None:
     tokens = load_tokens()
     if not tokens:
-        raise RuntimeError("MUSIC_TOKENS فارغ")
+        raise RuntimeError("MUSIC_TOKENS is empty")
 
     asyncio.create_task(start_health())
 
+    ffmpeg_exe = get_ffmpeg_executable()
+    states: dict[int, PlayerState] = {}
     bots: list[commands.Bot] = []
     tasks: list[asyncio.Task] = []
 
-    router = create_router(bots)
-    bots.append(router)
-
+    bots.append(create_router(bots, states, ffmpeg_exe))
     for i in range(1, len(tokens)):
         bots.append(create_worker(i))
 
