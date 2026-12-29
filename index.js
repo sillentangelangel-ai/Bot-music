@@ -8,6 +8,7 @@ const {
   VoiceConnectionStatus,
   entersState,
   NoSubscriberBehavior,
+  generateDependencyReport,
 } = require("@discordjs/voice");
 const prism = require("prism-media");
 const sodium = require("libsodium-wrappers");
@@ -70,7 +71,6 @@ function extractMentionAndArgs(content, botId) {
   const mentionPattern = `<@!?${botId}>`;
   const trimmed = content.trim();
 
-  // صيغة 1: !دخول @Bot أو !ش @Bot رابط
   let m = trimmed.match(
     new RegExp(`^!\\s*(\\S+)\\s+${mentionPattern}(?:\\s+(.*))?$`, "i")
   );
@@ -78,7 +78,6 @@ function extractMentionAndArgs(content, botId) {
     return { command: m[1].toLowerCase(), rest: (m[2] || "").trim() };
   }
 
-  // صيغة 2: ! @Bot دخول أو ! @Bot ش رابط
   m = trimmed.match(
     new RegExp(`^!\\s*${mentionPattern}\\s+(\\S+)(?:\\s+(.*))?$`, "i")
   );
@@ -139,6 +138,9 @@ function createBot(token, index) {
       });
 
       connection.setMaxListeners(30);
+      connection.on("debug", (msg) => {
+        console.log(`[Bot ${index + 1}][Voice] ${msg}`);
+      });
 
       connection.on("stateChange", async (_, newState) => {
         if (newState.status === VoiceConnectionStatus.Disconnected) {
@@ -161,8 +163,9 @@ function createBot(token, index) {
     }
 
     try {
-      await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
-    } catch {
+      await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
+    } catch (err) {
+      console.error(`[Bot ${index + 1}] Voice failed:`, err);
       await message.reply("تعذر تثبيت الاتصال بالروم الصوتي.");
       return null;
     }
@@ -191,7 +194,7 @@ function createBot(token, index) {
     }
   }
 
-  client.once("ready", () => {
+  client.once("clientReady", () => {
     console.log(`[Bot ${index + 1}] Logged in as ${client.user.tag}`);
   });
 
@@ -213,7 +216,6 @@ function createBot(token, index) {
       command = parsedMention.command;
       rest = parsedMention.rest;
     } else {
-      // بدون منشن: يستجيب فقط البوت الموجود في نفس رومك الصوتي لأوامر التحكم
       const parts = message.content.slice(PREFIX.length).trim().split(/\s+/);
       const rawCmd = (parts.shift() || "").toLowerCase();
       if (
@@ -310,6 +312,7 @@ function createBot(token, index) {
 }
 
 async function main() {
+  console.log(generateDependencyReport());
   await sodium.ready;
   const tokens = parseTokens();
   if (!tokens.length) {
