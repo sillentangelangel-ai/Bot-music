@@ -1,308 +1,169 @@
 import asyncio
-from dataclasses import dataclass, field
+import json
 import os
-import re
-from urllib.parse import urlparse
 from aiohttp import web
 import discord
-from discord.ext import commands
-
-PREFIX = "!"
-PORT = int(os.getenv("PORT", "10000"))
-FFMPEG_PATH = os.getenv("FFMPEG_PATH", "ffmpeg")
 
 
-@dataclass
-class VoiceSession:
-    queue: list[dict[str, str]] = field(default_factory=list)
-    text_channel_id: int | None = None
-    voice_channel_id: int | None = None
-    current_track: dict[str, str] | None = None
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+def load_bot_entries() -> list[dict]:
+    """يقرأ التوكنات والرومات من متغيرات البيئة أو config.json."""
+    raw_tokens = (
+        os.getenv("MUSIC_TOKENS")
+        or os.getenv("BOT_TOKENS")
+        or ""
+    ).strip()
+
+    entries: list[dict] = []
+
+    if os.path.exists("config.json"):
+        with open("config.json", "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                entries.extend(data)
+            elif isinstance(data, dict):
+                entries.extend(data.get("bots", []))
+
+    if raw_tokens:
+        # يدعم JSON array أو قائمة مفصولة بفاصلة/سطر: token:guild_id:channel_id
+        if raw_tokens.startswith("["):
+            parsed = json.loads(raw_tokens)
+            for item in parsed:
+                if isinstance(item, str):
+                    entries.append({"token": item.strip()})
+                elif isinstance(item, dict):
+                    entries.append(item)
+        else:
+            parts = [p.strip() for p in raw_tokens.replace("\n", ",").split(",") if p.strip()]
+            for part in parts:
+                pieces = part.split(":")
+                entry = {"token": pieces[0]}
+                if len(pieces) >= 2 and pieces[1].isdigit():
+                    entry["guild_id"] = int(pieces[1])
+                if len(pieces) >= 3 and pieces[2].isdigit():
+                    entry["channel_id"] = int(pieces[2])
+                entries.append(entry)
+
+    default_guild = os.getenv("DEFAULT_GUILD_ID", "").strip()
+    default_channel = os.getenv("DEFAULT_CHANNEL_ID", "").strip()
+
+    cleaned: list[dict] = []
+    for item in entries:
+        token = (item.get("token") or "").strip()
+        if not token:
+            continue
+        guild_id = item.get("guild_id") or (int(default_guild) if default_guild.isdigit() else None)
+        channel_id = item.get("channel_id") or (int(default_channel) if default_channel.isdigit() else None)
+        cleaned.append({
+            "token": token,
+            "guild_id": int(guild_id) if guild_id else None,
+            "channel_id": int(channel_id) if channel_id else None,
+            "self_deaf": bool(item.get("self_deaf", True)),
+            "self_mute": bool(item.get("self_mute", False)),
+        })
+    return cleaned
 
 
-def parse_tokens() -> list[str]:
-    raw = os.getenv("MUSIC_TOKENS") or os.getenv("DISCORD_TOKEN") or ""
-    tokens: list[str] = []
-    seen: set[str] = set()
-    for part in raw.replace("\n", ",").split(","):
-        token = part.strip()
-        if token and token not in seen:
-            seen.add(token)
-            tokens.append(token)
-    return tokens
+async def connect_voice(client: discord.Client, guild_id: int | None, channel_id: int | None, self_deaf: bool, self_mute: bool) -> None:
+    if not guild_id or not channel_id:
+        print(f"[{client.user}] لم يتم تحديد guild_id أو channel_id؛ البوت متصل بدون فويس.")
+        return
+
+    while not client.is_closed():
+        try:
+            guild = client.get_guild(guild_id) or await client.fetch_guild(guild_id)
+            channel = guild.get_channel(channel_id) or await guild.fetch_channel(channel_id)
+
+            if not isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+                print(f"[{client.user}] الروم {channel_id} ليس رومة صوتية.")
+                return
+
+            vc = discord.utils.get(client.voice_clients, guild=guild)
+            if vc is None or not vc.is_connected():
+                vc = await channel.connect(reconnect=True, self_deaf=self_deaf, self_mute=self_mute)
+                print(f"[{client.user}] دخل الفويس: {channel.name}")
+            elif vc.channel.id != channel.id:
+                await vc.move_to(channel)
+                print(f"[{client.user}] انتقل إلى الفويس: {channel.name}")
+
+        except Exception as exc:
+            print(f"[{client.user}] خطأ في الاتصال بالفويس: {exc}")
+
+        await asyncio.sleep(15)
 
 
-def is_valid_url(value: str) -> bool:
-    try:
-        parsed = urlparse(value.strip())
-        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
-    except Exception:
-        return False
+async def run_single_bot(entry: dict, index: int) -> None:
+    intents = discord.Intents.default()
+    intents.guilds = True
+    intents.voice_states = True
+
+    client = discord.Client(intents=intents)
+
+    @client.event
+    async def on_ready() -> None:
+        print(f"[Bot #{index + 1}] جاهز: {client.user} ({client.user.id})")
+        client.loop.create_task(
+            connect_voice(
+                client,
+                entry["guild_id"],
+                entry["channel_id"],
+                entry["self_deaf"],
+                entry["self_mute"],
+            )
+        )
+
+    @client.event
+    async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState) -> None:
+        if client.user and member.id == client.user.id and after.channel is None:
+            print(f"[{client.user}] خرج من الفويس؛ إعادة المحاولة...")
+            await asyncio.sleep(3)
+            await connect_voice(
+                client,
+                entry["guild_id"],
+                entry["channel_id"],
+                entry["self_deaf"],
+                entry["self_mute"],
+            )
+
+    while True:
+        try:
+            await client.start(entry["token"])
+        except Exception as exc:
+            print(f"[Bot #{index + 1}] فشل التشغيل: {exc}")
+            await asyncio.sleep(10)
 
 
-def extract_mention_command(content: str, bot_id: int) -> tuple[str, str] | None:
-    """
-    يدعم الصيغتين:
-      - !دخول @Bot
-      - !ش @Bot <url>
-      - !@Bot دخول
-      - !@Bot ش <url>
-    """
-    text = content.strip()
-    mention = rf"<@!?{bot_id}>"
-
-    m = re.match(rf"^!\s*(\S+)\s+{mention}(?:\s+(.*))?$", text, flags=re.IGNORECASE | re.DOTALL)
-    if m:
-        return m.group(1).lower(), (m.group(2) or "").strip()
-
-    m = re.match(rf"^!\s*{mention}\s+(\S+)(?:\s+(.*))?$", text, flags=re.IGNORECASE | re.DOTALL)
-    if m:
-        return m.group(1).lower(), (m.group(2) or "").strip()
-
-    return None
-
-
-def build_ffmpeg_source(url: str) -> discord.FFmpegPCMAudio:
-    before_opts = (
-        "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
-        "-analyzeduration 0 -loglevel error"
-    )
-    return discord.FFmpegPCMAudio(
-        url,
-        executable=FFMPEG_PATH,
-        before_options=before_opts,
-        options="-vn -f s16le -ar 48000 -ac 2",
-    )
-
-
-async def start_health_server() -> None:
-    app = web.Application()
-
+async def start_health_server() -> web.AppRunner:
     async def health(_request: web.Request) -> web.Response:
         return web.Response(text="OK")
 
+    app = web.Application()
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
 
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    print(f"Health server listening on {PORT}")
+    print(f"[HTTP] Health server يعمل على المنفذ {port}")
+    return runner
 
 
-def build_bot(index: int) -> commands.Bot:
-    intents = discord.Intents.default()
-    intents.message_content = True
-    intents.voice_states = True
+async def main() -> None:
+    entries = load_bot_entries()
+    if not entries:
+        raise RuntimeError("لم يتم العثور على أي توكنات في MUSIC_TOKENS أو BOT_TOKENS أو config.json.")
 
-    bot = commands.Bot(command_prefix=PREFIX, intents=intents)
-    sessions: dict[tuple[int, int], VoiceSession] = {}
-
-    def get_session(guild_id: int, bot_id: int) -> VoiceSession:
-        key = (guild_id, bot_id)
-        if key not in sessions:
-            sessions[key] = VoiceSession()
-        return sessions[key]
-
-    def get_bot_voice_channel_id(guild: discord.Guild, session: VoiceSession) -> int | None:
-        vc = guild.voice_client
-        if vc and vc.channel:
-            return vc.channel.id
-        return session.voice_channel_id
-
-    async def ensure_voice_connection(
-        message: discord.Message,
-        session: VoiceSession,
-    ) -> discord.VoiceClient | None:
-        member = message.author if isinstance(message.author, discord.Member) else None
-        voice_channel = member.voice.channel if (member and member.voice) else None
-        if not voice_channel:
-            await message.reply("ادخل روم صوتي أولاً.")
-            return None
-
-        guild = message.guild
-        assert guild is not None
-
-        async with session.lock:
-            vc = guild.voice_client
-            try:
-                if vc and vc.is_connected():
-                    if vc.channel != voice_channel:
-                        await vc.move_to(voice_channel)
-                else:
-                    if vc:
-                        await vc.disconnect(force=True)
-                    vc = await voice_channel.connect(self_deaf=True, timeout=20.0, reconnect=True)
-            except Exception as exc:
-                print(f"[Bot {index + 1}] Voice connect error: {exc}")
-                await message.reply("تعذر تثبيت الاتصال بالروم الصوتي.")
-                return None
-
-            session.voice_channel_id = voice_channel.id
-            return vc
-
-    async def play_next(guild: discord.Guild, bot_id: int, session: VoiceSession) -> None:
-        async with session.lock:
-            vc = guild.voice_client
-            if not vc or not vc.is_connected():
-                session.current_track = None
-                return
-
-            if not session.queue:
-                session.current_track = None
-                return
-
-            if vc.is_playing() or vc.is_paused():
-                return
-
-            track = session.queue.pop(0)
-            session.current_track = track
-
-            def after_play(error: Exception | None) -> None:
-                if error:
-                    print(f"[Bot {index + 1}] Playback error: {error}")
-                fut = asyncio.run_coroutine_threadsafe(
-                    play_next(guild, bot_id, session),
-                    bot.loop,
-                )
-                try:
-                    fut.result(timeout=5)
-                except Exception:
-                    pass
-
-            source = build_ffmpeg_source(track["url"])
-            vc.play(source, after=after_play)
-
-            if session.text_channel_id:
-                ch = guild.get_channel(session.text_channel_id)
-                if isinstance(ch, discord.TextChannel):
-                    asyncio.create_task(ch.send(f"جاري التشغيل: {track['label']}"))
-
-    @bot.event
-    async def on_ready():
-        print(f"[Bot {index + 1}] Logged in as {bot.user}")
-
-    @bot.event
-    async def on_voice_state_update(
-        member: discord.Member,
-        before: discord.VoiceState,
-        after: discord.VoiceState,
-    ):
-        if not bot.user or member.id != bot.user.id:
-            return
-        session = get_session(member.guild.id, bot.user.id)
-        if after.channel:
-            session.voice_channel_id = after.channel.id
-        elif before.channel and not after.channel:
-            session.voice_channel_id = None
-            session.current_track = None
-            session.queue.clear()
-
-    @bot.event
-    async def on_message(message: discord.Message):
-        if message.author.bot or not message.guild or not bot.user:
-            return
-        if not message.content.startswith(PREFIX):
-            return
-
-        guild = message.guild
-        bot_id = bot.user.id
-        session = get_session(guild.id, bot_id)
-
-        member = message.author if isinstance(message.author, discord.Member) else None
-        user_voice_id = member.voice.channel.id if (member and member.voice and member.voice.channel) else None
-        bot_voice_id = get_bot_voice_channel_id(guild, session)
-
-        parsed = extract_mention_command(message.content, bot_id)
-        mentioned = parsed is not None
-
-        if mentioned:
-            command, rest = parsed
-        else:
-            parts = message.content[len(PREFIX):].strip().split()
-            if not parts:
-                return
-            command = parts[0].lower()
-            rest = " ".join(parts[1:]).strip()
-
-            # بدون منشن: يُسمح فقط بأوامر التحكم للبوت الموجود في نفس رومك الصوتي
-            if command not in ("توقيف", "stop", "تخطي", "skip"):
-                return
-            if not user_voice_id or not bot_voice_id or user_voice_id != bot_voice_id:
-                return
-
-        session.text_channel_id = message.channel.id
-
-        if command in ("دخول", "join"):
-            if not mentioned:
-                return
-            vc = await ensure_voice_connection(message, session)
-            if vc and vc.channel:
-                await message.reply(f"دخلت الروم: **{vc.channel.name}**")
-            return
-
-        if command in ("ش", "play"):
-            if not mentioned:
-                return
-            target = rest.split()[0] if rest else ""
-            if not is_valid_url(target):
-                await message.reply(
-                    "اكتب رابط صوتي أو بث مباشر بعد المنشن (مثال: `!ش @Bot https://example.com/audio.mp3`)."
-                )
-                return
-
-            vc = await ensure_voice_connection(message, session)
-            if not vc:
-                return
-
-            session.queue.append({"url": target, "label": target})
-            if not vc.is_playing() and not vc.is_paused():
-                await message.reply("تمت الإضافة وبدأ التشغيل.")
-                await play_next(guild, bot_id, session)
-            else:
-                await message.reply(f"تمت الإضافة للقائمة (الدور: {len(session.queue)}).")
-            return
-
-        if command in ("تخطي", "skip"):
-            vc = guild.voice_client
-            if not vc or (not vc.is_playing() and not vc.is_paused()):
-                await message.reply("ما فيه مقطع شغال حالياً.")
-                return
-            vc.stop()
-            await message.reply("تم التخطي.")
-            return
-
-        if command in ("توقيف", "stop"):
-            async with session.lock:
-                session.queue.clear()
-                session.current_track = None
-                session.voice_channel_id = None
-                vc = guild.voice_client
-                if vc:
-                    if vc.is_playing() or vc.is_paused():
-                        vc.stop()
-                    await vc.disconnect(force=True)
-            await message.reply("تم الإيقاف والخروج من الروم.")
-            return
-
-    return bot
-
-
-async def run_all() -> None:
-    tokens = parse_tokens()
-    if not tokens:
-        raise RuntimeError("MUSIC_TOKENS (or DISCORD_TOKEN) is missing")
-
-    await start_health_server()
-
-    tasks = [
-        asyncio.create_task(build_bot(idx).start(token))
-        for idx, token in enumerate(tokens)
-    ]
-    await asyncio.gather(*tasks)
+    runner = await start_health_server()
+    try:
+        tasks = []
+        for idx, entry in enumerate(entries):
+            tasks.append(asyncio.create_task(run_single_bot(entry, idx)))
+            await asyncio.sleep(2)  # تقليل احتمالية Rate Limit عند الإقلاع
+        await asyncio.gather(*tasks)
+    finally:
+        await runner.cleanup()
 
 
 if __name__ == "__main__":
-    asyncio.run(run_all())
+    asyncio.run(main())
