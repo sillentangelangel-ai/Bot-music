@@ -1,8 +1,0 @@
-services:
-  - type: web
-    name: discord-music-bot
-    runtime: docker
-    plan: free
-    envVars:
-      - key: MUSIC_TOKENS
-        sync: false
