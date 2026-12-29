@@ -15,7 +15,6 @@ const sodium = require("libsodium-wrappers");
 const PREFIX = "!";
 const PORT = process.env.PORT || 10000;
 
-// سيرفر HTTP لإبقاء Render Web Service حياً
 http
   .createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/plain" });
@@ -43,7 +42,7 @@ function isValidUrl(value) {
 }
 
 function createFfmpegStream(url) {
-  const ffmpeg = new prism.FFmpeg({
+  return new prism.FFmpeg({
     args: [
       "-reconnect",
       "1",
@@ -65,7 +64,16 @@ function createFfmpegStream(url) {
       "2",
     ],
   });
-  return ffmpeg;
+}
+
+function extractMentionAndArgs(content, botId) {
+  const mentionRegex = new RegExp(`^!\\s*<@!?${botId}>\\s*(\\S+)(?:\\s+(.*))?$`, "i");
+  const match = content.trim().match(mentionRegex);
+  if (!match) return null;
+  return {
+    command: match[1].toLowerCase(),
+    rest: (match[2] || "").trim(),
+  };
 }
 
 function createBot(token, index) {
@@ -90,7 +98,9 @@ function createBot(token, index) {
         player,
         queue: [],
         textChannel: null,
+        voiceChannelId: null,
         playing: false,
+        bound: false,
       });
     }
     return sessions.get(guildId);
@@ -112,6 +122,8 @@ function createBot(token, index) {
         selfDeaf: true,
       });
 
+      connection.setMaxListeners(30);
+
       connection.on("stateChange", async (_, newState) => {
         if (newState.status === VoiceConnectionStatus.Disconnected) {
           try {
@@ -129,6 +141,7 @@ function createBot(token, index) {
 
       connection.subscribe(session.player);
       session.connection = connection;
+      session.voiceChannelId = voiceChannel.id;
     }
 
     try {
@@ -152,9 +165,7 @@ function createBot(token, index) {
 
     session.playing = true;
     const pcm = createFfmpegStream(nextItem.url);
-    const resource = createAudioResource(pcm, {
-      inputType: prism.opus ? "raw" : "raw",
-    });
+    const resource = createAudioResource(pcm, { inputType: "raw" });
 
     session.player.play(resource);
     if (session.textChannel) {
@@ -164,25 +175,47 @@ function createBot(token, index) {
 
   client.once("ready", () => {
     console.log(`[Bot ${index + 1}] Logged in as ${client.user.tag}`);
-
-    for (const [, session] of sessions) {
-      session.player.removeAllListeners();
-    }
   });
 
   client.on("messageCreate", async (message) => {
-    if (message.author.bot || !message.guild) return;
+    if (message.author.bot || !message.guild || !client.user) return;
     if (!message.content.startsWith(PREFIX)) return;
 
-    const args = message.content.slice(PREFIX.length).trim().split(/\s+/);
-    const command = (args.shift() || "").toLowerCase();
     const guildId = message.guild.id;
     const session = getSession(guildId);
+    const botVoiceId =
+      message.guild.members.me?.voice?.channelId || session.voiceChannelId;
+    const userVoiceId = message.member?.voice?.channelId || null;
+
+    const parsedMention = extractMentionAndArgs(message.content, client.user.id);
+    let command = null;
+    let rest = "";
+
+    if (parsedMention) {
+      command = parsedMention.command;
+      rest = parsedMention.rest;
+    } else {
+      // بدون منشن: يستجيب فقط البوت الموجود في نفس رومك الصوتي لأوامر التحكم
+      const parts = message.content.slice(PREFIX.length).trim().split(/\s+/);
+      const rawCmd = (parts.shift() || "").toLowerCase();
+      if (
+        (rawCmd === "توقيف" || rawCmd === "stop" || rawCmd === "تخطي" || rawCmd === "skip") &&
+        userVoiceId &&
+        botVoiceId &&
+        userVoiceId === botVoiceId
+      ) {
+        command = rawCmd;
+        rest = parts.join(" ");
+      }
+    }
+
+    if (!command) return;
+
     session.textChannel = message.channel;
 
-    // ربط حدث الانتهاء مرة واحدة لكل جلسة
     if (!session.bound) {
       session.bound = true;
+      session.player.setMaxListeners(30);
       session.player.on(AudioPlayerStatus.Idle, () => {
         playNext(guildId);
       });
@@ -196,16 +229,18 @@ function createBot(token, index) {
     }
 
     if (command === "دخول" || command === "join") {
+      if (!parsedMention) return;
       const conn = await ensureConnection(message, session);
       if (!conn) return;
       return message.reply(`دخلت الروم: **${message.member.voice.channel.name}**`);
     }
 
     if (command === "ش" || command === "play") {
-      const target = args[0];
+      if (!parsedMention) return;
+      const target = rest.split(/\s+/)[0];
       if (!target || !isValidUrl(target)) {
         return message.reply(
-          "اكتب رابط صوتي أو بث مباشر بعد `!ش` (مثال: `!ش https://example.com/audio.mp3`)."
+          "اكتب رابط صوتي أو بث مباشر بعد المنشن (مثال: `!ش @Bot https://example.com/audio.mp3`)."
         );
       }
 
@@ -232,10 +267,14 @@ function createBot(token, index) {
       session.queue = [];
       session.playing = false;
       session.player.stop(true);
-      if (session.connection && session.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+      if (
+        session.connection &&
+        session.connection.state.status !== VoiceConnectionStatus.Destroyed
+      ) {
         session.connection.destroy();
       }
       session.connection = null;
+      session.voiceChannelId = null;
       return message.reply("تم الإيقاف والخروج من الروم.");
     }
   });
