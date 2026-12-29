@@ -67,13 +67,26 @@ function createFfmpegStream(url) {
 }
 
 function extractMentionAndArgs(content, botId) {
-  const mentionRegex = new RegExp(`^!\\s*<@!?${botId}>\\s*(\\S+)(?:\\s+(.*))?$`, "i");
-  const match = content.trim().match(mentionRegex);
-  if (!match) return null;
-  return {
-    command: match[1].toLowerCase(),
-    rest: (match[2] || "").trim(),
-  };
+  const mentionPattern = `<@!?${botId}>`;
+  const trimmed = content.trim();
+
+  // صيغة 1: !دخول @Bot أو !ش @Bot رابط
+  let m = trimmed.match(
+    new RegExp(`^!\\s*(\\S+)\\s+${mentionPattern}(?:\\s+(.*))?$`, "i")
+  );
+  if (m) {
+    return { command: m[1].toLowerCase(), rest: (m[2] || "").trim() };
+  }
+
+  // صيغة 2: ! @Bot دخول أو ! @Bot ش رابط
+  m = trimmed.match(
+    new RegExp(`^!\\s*${mentionPattern}\\s+(\\S+)(?:\\s+(.*))?$`, "i")
+  );
+  if (m) {
+    return { command: m[1].toLowerCase(), rest: (m[2] || "").trim() };
+  }
+
+  return null;
 }
 
 function createBot(token, index) {
@@ -114,7 +127,10 @@ function createBot(token, index) {
     }
 
     let connection = session.connection;
-    if (!connection || connection.state.status === VoiceConnectionStatus.Destroyed) {
+    if (
+      !connection ||
+      connection.state.status === VoiceConnectionStatus.Destroyed
+    ) {
       connection = joinVoiceChannel({
         channelId: voiceChannel.id,
         guildId: message.guild.id,
@@ -169,7 +185,9 @@ function createBot(token, index) {
 
     session.player.play(resource);
     if (session.textChannel) {
-      session.textChannel.send(`جاري التشغيل: ${nextItem.label}`).catch(() => {});
+      session.textChannel
+        .send(`جاري التشغيل: ${nextItem.label}`)
+        .catch(() => {});
     }
   }
 
@@ -199,7 +217,10 @@ function createBot(token, index) {
       const parts = message.content.slice(PREFIX.length).trim().split(/\s+/);
       const rawCmd = (parts.shift() || "").toLowerCase();
       if (
-        (rawCmd === "توقيف" || rawCmd === "stop" || rawCmd === "تخطي" || rawCmd === "skip") &&
+        (rawCmd === "توقيف" ||
+          rawCmd === "stop" ||
+          rawCmd === "تخطي" ||
+          rawCmd === "skip") &&
         userVoiceId &&
         botVoiceId &&
         userVoiceId === botVoiceId
@@ -222,7 +243,9 @@ function createBot(token, index) {
       session.player.on("error", (err) => {
         console.error(`[Bot ${index + 1}] Player error:`, err.message);
         if (session.textChannel) {
-          session.textChannel.send("صار خطأ أثناء تشغيل المقطع.").catch(() => {});
+          session.textChannel
+            .send("صار خطأ أثناء تشغيل المقطع.")
+            .catch(() => {});
         }
         playNext(guildId);
       });
@@ -232,7 +255,9 @@ function createBot(token, index) {
       if (!parsedMention) return;
       const conn = await ensureConnection(message, session);
       if (!conn) return;
-      return message.reply(`دخلت الروم: **${message.member.voice.channel.name}**`);
+      return message.reply(
+        `دخلت الروم: **${message.member.voice.channel.name}**`
+      );
     }
 
     if (command === "ش" || command === "play") {
@@ -253,7 +278,9 @@ function createBot(token, index) {
         await message.reply("تمت الإضافة وبدأ التشغيل.");
         playNext(guildId);
       } else {
-        await message.reply(`تمت الإضافة للقائمة (الدور: ${session.queue.length}).`);
+        await message.reply(
+          `تمت الإضافة للقائمة (الدور: ${session.queue.length}).`
+        );
       }
     }
 
